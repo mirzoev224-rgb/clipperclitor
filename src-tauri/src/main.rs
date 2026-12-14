@@ -1,7 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use serde::Serialize;
-use std::{collections::HashMap, fs, io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::Duration};
+use std::{collections::HashMap, fs, io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}}, thread, time::Duration};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use tauri::{Emitter, Manager, State};
+
+static TOOLS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Default)]
 struct AppState { jobs: Mutex<HashMap<String, Arc<AtomicBool>>>, children: Mutex<HashMap<String, Arc<Mutex<Child>>>> }
@@ -13,31 +17,103 @@ fn tools_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let dir = base.join("tools"); fs::create_dir_all(&dir).map_err(|e| e.to_string())?; Ok(dir)
 }
-fn run_powershell(script: &str) -> Result<(), String> {
-    let status = Command::new("powershell.exe").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]).status().map_err(|e| format!("Не удалось запустить PowerShell: {e}"))?;
-    if status.success() { Ok(()) } else { Err(format!("Установка зависимостей завершилась с кодом {status}")) }
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
-fn install_ffmpeg(dir: &Path, force: bool) -> Result<(), String> {
-    let ffmpeg = dir.join("ffmpeg.exe");
-    if ffmpeg.exists() && !force { return Ok(()); }
-    let zip = dir.join("ffmpeg.zip"); let extract = dir.join("ffmpeg-temp");
-    let script = format!("$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile '{}'; Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force; $f=Get-ChildItem -Path '{}' -Filter ffmpeg.exe -Recurse | Select-Object -First 1; if(-not $f){{throw 'ffmpeg.exe not found'}}; Copy-Item $f.FullName '{}' -Force; Remove-Item '{}' -Recurse -Force; Remove-Item '{}' -Force", zip.display(), zip.display(), extract.display(), extract.display(), ffmpeg.display(), extract.display(), zip.display());
-    run_powershell(&script).map_err(|e| format!("Не удалось установить FFmpeg: {e}"))
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+fn powershell_command(script: &str) -> Command {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
 }
-fn ensure_tools_inner(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let ytdlp = dir.join("yt-dlp.exe");
-    if !ytdlp.exists() {
-        let url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-        let script = format!("$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}'", url, ytdlp.display());
-        run_powershell(&script).map_err(|e| format!("Не удалось скачать yt-dlp: {e}"))?;
+fn run_powershell_once(script: &str) -> Result<String, String> {
+    let output = powershell_command(script).output().map_err(|e| format!("Не удалось запустить PowerShell: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.success() {
+        return Ok(stdout);
     }
-    install_ffmpeg(dir, false)?;
-    Ok((ytdlp, dir.join("ffmpeg.exe")))
+    let details = if stderr.is_empty() { stdout } else { stderr };
+    let suffix = if details.is_empty() { String::new() } else { format!(": {details}") };
+    Err(format!("PowerShell завершился с кодом {}{}", output.status, suffix))
+}
+fn run_powershell(script: &str) -> Result<String, String> {
+    let mut last_error = String::new();
+    for attempt in 1..=2 {
+        match run_powershell_once(script) {
+            Ok(output) => return Ok(output),
+            Err(error) => {
+                last_error = error;
+                if attempt < 2 { thread::sleep(Duration::from_secs(2)); }
+            }
+        }
+    }
+    Err(last_error)
+}
+fn download_script(url: &str, dest: &Path) -> String {
+    let part = dest.with_extension("part");
+    format!(
+        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
+         $tmp={}; $dst={}; Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; \
+         Invoke-WebRequest -UseBasicParsing -Uri {} -OutFile $tmp; \
+         Move-Item -LiteralPath $tmp -Destination $dst -Force",
+        ps_quote(&part.to_string_lossy()),
+        ps_quote(&dest.to_string_lossy()),
+        ps_quote(url)
+    )
 }
 fn tool_version(exe: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new(exe).args(args).output().map_err(|e| e.to_string())?;
     if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()); }
     Ok(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string())
+}
+fn ensure_ytdlp(dir: &Path) -> Result<PathBuf, String> {
+    let ytdlp = dir.join("yt-dlp.exe");
+    if ytdlp.exists() && tool_version(&ytdlp, &["--version"]).is_ok() {
+        return Ok(ytdlp);
+    }
+    let _ = fs::remove_file(&ytdlp);
+    let url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+    run_powershell(&download_script(url, &ytdlp)).map_err(|e| format!("Не удалось скачать yt-dlp: {e}"))?;
+    tool_version(&ytdlp, &["--version"]).map_err(|e| format!("yt-dlp скачан, но не запускается: {e}"))?;
+    Ok(ytdlp)
+}
+fn install_ffmpeg(dir: &Path, force: bool) -> Result<(), String> {
+    let ffmpeg = dir.join("ffmpeg.exe");
+    if !force && ffmpeg.exists() && tool_version(&ffmpeg, &["-version"]).is_ok() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(&ffmpeg);
+    let zip = dir.join("ffmpeg.zip");
+    let extract = dir.join("ffmpeg-temp");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
+         $zip={}; $extract={}; $dst={}; \
+         Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue; \
+         Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue; \
+         Invoke-WebRequest -UseBasicParsing -Uri {} -OutFile $zip; \
+         Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force; \
+         $f=Get-ChildItem -Path $extract -Filter ffmpeg.exe -Recurse | Select-Object -First 1; \
+         Copy-Item -LiteralPath $f.FullName -Destination $dst -Force; \
+         Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue; \
+         Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue",
+        ps_quote(&zip.to_string_lossy()),
+        ps_quote(&extract.to_string_lossy()),
+        ps_quote(&ffmpeg.to_string_lossy()),
+        ps_quote("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip")
+    );
+    run_powershell(&script).map_err(|e| format!("Не удалось установить FFmpeg: {e}"))?;
+    tool_version(&ffmpeg, &["-version"]).map_err(|e| format!("FFmpeg скачан, но не запускается: {e}"))?;
+    Ok(())
+}
+fn ensure_tools_inner(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let _guard = TOOLS_LOCK.get_or_init(|| Mutex::new(())).lock().map_err(|e| e.to_string())?;
+    let ytdlp = ensure_ytdlp(dir)?;
+    install_ffmpeg(dir, false)?;
+    Ok((ytdlp, dir.join("ffmpeg.exe")))
 }
 fn component_versions_inner(dir: &Path) -> Result<ComponentVersions, String> {
     let (ytdlp, ffmpeg) = ensure_tools_inner(dir)?;
@@ -71,7 +147,10 @@ async fn update_ytdlp(app: tauri::AppHandle) -> Result<String, String> {
 async fn update_ffmpeg(app: tauri::AppHandle) -> Result<String, String> {
     let dir = tools_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        install_ffmpeg(&dir, true)?;
+        {
+            let _guard = TOOLS_LOCK.get_or_init(|| Mutex::new(())).lock().map_err(|e| e.to_string())?;
+            install_ffmpeg(&dir, true)?;
+        }
         Ok(component_versions_inner(&dir)?.ffmpeg)
     }).await.map_err(|e| e.to_string())?
 }
