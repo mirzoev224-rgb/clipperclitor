@@ -1,11 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use serde::Serialize;
-use std::{collections::HashMap, fs, io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}}, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    thread,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+use fs2::FileExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use tauri::{Emitter, Manager, State};
 
-static TOOLS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TOOLS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct AppState { jobs: Mutex<HashMap<String, Arc<AtomicBool>>>, children: Mutex<HashMap<String, Arc<Mutex<Child>>>> }
@@ -17,150 +27,512 @@ fn tools_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let dir = base.join("tools"); fs::create_dir_all(&dir).map_err(|e| e.to_string())?; Ok(dir)
 }
-fn ps_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-fn powershell_command(script: &str) -> Command {
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script]);
+const FFMPEG_ZIP_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+
+fn hidden_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
-fn run_powershell_once(script: &str) -> Result<String, String> {
-    let output = powershell_command(script).output().map_err(|e| format!("Не удалось запустить PowerShell: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if output.status.success() {
-        return Ok(stdout);
-    }
-    let details = if stderr.is_empty() { stdout } else { stderr };
-    let suffix = if details.is_empty() { String::new() } else { format!(": {details}") };
-    Err(format!("PowerShell завершился с кодом {}{}", output.status, suffix))
+#[derive(Clone, Serialize)]
+struct ComponentProgress { component: String, stage: String, downloaded: u64, total: u64 }
+fn emit_component(app: &tauri::AppHandle, component: &str, stage: &str, downloaded: u64, total: u64) {
+    let _ = app.emit("component-progress", ComponentProgress { component: component.to_string(), stage: stage.to_string(), downloaded, total });
 }
-fn run_powershell(script: &str) -> Result<String, String> {
-    let mut last_error = String::new();
-    for attempt in 1..=2 {
-        match run_powershell_once(script) {
-            Ok(output) => return Ok(output),
-            Err(error) => {
-                last_error = error;
-                if attempt < 2 { thread::sleep(Duration::from_secs(2)); }
+fn tool_version(exe: &Path, args: &[&str]) -> Result<String, String> {
+    let out = hidden_command(exe).args(args).output().map_err(|e| e.to_string())?;
+    if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()); }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string())
+}
+fn fingerprint(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("{}:{}", meta.len(), modified))
+}
+fn marker_path(dir: &Path, name: &str) -> PathBuf { dir.join(format!(".{name}.ready")) }
+fn cached_version(dir: &Path, name: &str, exe: &Path) -> Option<String> {
+    let content = fs::read_to_string(marker_path(dir, name)).ok()?;
+    let mut lines = content.lines();
+    if lines.next()? != fingerprint(exe)? { return None; }
+    let version = lines.next()?.trim();
+    if version.is_empty() { None } else { Some(version.to_string()) }
+}
+fn mark_ready(dir: &Path, name: &str, exe: &Path, version: &str) {
+    if let Some(fp) = fingerprint(exe) {
+        let _ = fs::write(marker_path(dir, name), format!("{fp}\n{version}\n"));
+    }
+}
+fn http_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .user_agent(format!("Clipper/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(900))
+        .build()
+        .map_err(|e| format!("Не удалось создать HTTP-клиент: {e}"))
+}
+fn part_path(path: &Path) -> PathBuf { PathBuf::from(format!("{}.part", path.display())) }
+fn file_len(path: &Path) -> u64 { fs::metadata(path).map(|m| m.len()).unwrap_or(0) }
+fn replace_file(src: &Path, dest: &Path) -> Result<(), String> {
+    let backup = PathBuf::from(format!("{}.old", dest.display()));
+    let _ = fs::remove_file(&backup);
+    let had_dest = dest.exists();
+    if had_dest {
+        if let Err(error) = fs::rename(dest, &backup) {
+            return Err(format!("Не удалось заменить файл: {error}"));
+        }
+    }
+    match fs::rename(src, dest) {
+        Ok(()) => {
+            if had_dest { let _ = fs::remove_file(&backup); }
+            Ok(())
+        }
+        Err(_) => match fs::copy(src, dest) {
+            Ok(_) => {
+                let _ = fs::remove_file(src);
+                if had_dest { let _ = fs::remove_file(&backup); }
+                Ok(())
             }
+            Err(error) => {
+                if had_dest { let _ = fs::rename(&backup, dest); }
+                Err(format!("Не удалось сохранить файл: {error}"))
+            }
+        },
+    }
+}
+fn download_whole(app: &tauri::AppHandle, client: &reqwest::blocking::Client, url: &str, dest: &Path, component: &str, expected: Option<u64>) -> Result<(), String> {
+    let part = part_path(dest);
+    let mut last_error = String::new();
+    for attempt in 1..=4u64 {
+        if attempt > 1 { thread::sleep(Duration::from_secs(attempt - 1)); }
+        let existing = file_len(&part);
+        if let Some(total) = expected {
+            if existing == total {
+                replace_file(&part, dest)?;
+                return Ok(());
+            }
+            if existing > total { let _ = fs::remove_file(&part); }
+        }
+        match download_whole_attempt(app, client, url, &part, component, expected) {
+            Ok(()) => {
+                if let Some(total) = expected {
+                    if file_len(&part) != total { last_error = format!("Скачано {} из {} байт", file_len(&part), total); continue; }
+                }
+                replace_file(&part, dest)?;
+                return Ok(());
+            }
+            Err(error) => last_error = error,
         }
     }
     Err(last_error)
 }
-fn download_script(url: &str, dest: &Path) -> String {
-    let part = dest.with_extension("part");
-    format!(
-        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
-         $tmp={}; $dst={}; Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; \
-         Invoke-WebRequest -UseBasicParsing -Uri {} -OutFile $tmp; \
-         Move-Item -LiteralPath $tmp -Destination $dst -Force",
-        ps_quote(&part.to_string_lossy()),
-        ps_quote(&dest.to_string_lossy()),
-        ps_quote(url)
-    )
-}
-fn tool_version(exe: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(exe).args(args).output().map_err(|e| e.to_string())?;
-    if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()); }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string())
-}
-fn ensure_ytdlp(dir: &Path) -> Result<PathBuf, String> {
-    let ytdlp = dir.join("yt-dlp.exe");
-    if ytdlp.exists() && tool_version(&ytdlp, &["--version"]).is_ok() {
-        return Ok(ytdlp);
+fn download_whole_attempt(app: &tauri::AppHandle, client: &reqwest::blocking::Client, url: &str, part: &Path, component: &str, expected: Option<u64>) -> Result<(), String> {
+    let existing = file_len(part);
+    let mut request = client.get(url).header(reqwest::header::ACCEPT_ENCODING, "identity");
+    if existing > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={existing}-"));
     }
-    let _ = fs::remove_file(&ytdlp);
-    let url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-    run_powershell(&download_script(url, &ytdlp)).map_err(|e| format!("Не удалось скачать yt-dlp: {e}"))?;
-    tool_version(&ytdlp, &["--version"]).map_err(|e| format!("yt-dlp скачан, но не запускается: {e}"))?;
-    Ok(ytdlp)
-}
-fn install_ffmpeg(dir: &Path, force: bool) -> Result<(), String> {
-    let ffmpeg = dir.join("ffmpeg.exe");
-    if !force && ffmpeg.exists() && tool_version(&ffmpeg, &["-version"]).is_ok() {
-        return Ok(());
+    let mut response = request.send().map_err(|e| format!("Ошибка сети: {e}"))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
+        let _ = fs::remove_file(part);
+        return Err("Сервер не подтвердил докачку, начинаю заново".into());
     }
-    let _ = fs::remove_file(&ffmpeg);
-    let zip = dir.join("ffmpeg.zip");
-    let extract = dir.join("ffmpeg-temp");
-    let script = format!(
-        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
-         $zip={}; $extract={}; $dst={}; \
-         Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue; \
-         Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue; \
-         Invoke-WebRequest -UseBasicParsing -Uri {} -OutFile $zip; \
-         Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force; \
-         $f=Get-ChildItem -Path $extract -Filter ffmpeg.exe -Recurse | Select-Object -First 1; \
-         Copy-Item -LiteralPath $f.FullName -Destination $dst -Force; \
-         Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue; \
-         Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue",
-        ps_quote(&zip.to_string_lossy()),
-        ps_quote(&extract.to_string_lossy()),
-        ps_quote(&ffmpeg.to_string_lossy()),
-        ps_quote("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip")
-    );
-    run_powershell(&script).map_err(|e| format!("Не удалось установить FFmpeg: {e}"))?;
-    tool_version(&ffmpeg, &["-version"]).map_err(|e| format!("FFmpeg скачан, но не запускается: {e}"))?;
+    let (file, mut downloaded, total) = if existing > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let total = response.content_length().map(|length| length + existing).or(expected);
+        (OpenOptions::new().append(true).open(part).map_err(|e| format!("Не удалось открыть временный файл: {e}"))?, existing, total)
+    } else if status.is_success() {
+        let total = response.content_length().or(expected);
+        (File::create(part).map_err(|e| format!("Не удалось создать временный файл: {e}"))?, 0, total)
+    } else {
+        return Err(format!("HTTP {}", status.as_u16()));
+    };
+    emit_component(app, component, "download", downloaded, total.unwrap_or(0));
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut last_emit = Instant::now();
+    loop {
+        let read = response.read(&mut buffer).map_err(|e| format!("Ошибка загрузки: {e}"))?;
+        if read == 0 { break; }
+        writer.write_all(&buffer[..read]).map_err(|e| format!("Ошибка записи: {e}"))?;
+        downloaded += read as u64;
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            emit_component(app, component, "download", downloaded, total.unwrap_or(0));
+            last_emit = Instant::now();
+        }
+    }
+    writer.flush().map_err(|e| format!("Ошибка записи: {e}"))?;
+    drop(writer);
+    if let Some(total) = total {
+        if downloaded != total { return Err(format!("Загрузка прервана: {downloaded} из {total} байт")); }
+    }
+    if let Some(total) = expected {
+        if downloaded != total { return Err(format!("Загрузка прервана: {downloaded} из {total} байт")); }
+    }
+    emit_component(app, component, "download", downloaded, downloaded);
     Ok(())
 }
-fn ensure_tools_inner(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let _guard = TOOLS_LOCK.get_or_init(|| Mutex::new(())).lock().map_err(|e| e.to_string())?;
-    let ytdlp = ensure_ytdlp(dir)?;
-    install_ffmpeg(dir, false)?;
-    Ok((ytdlp, dir.join("ffmpeg.exe")))
+fn download_range(app: &tauri::AppHandle, client: &reqwest::blocking::Client, url: &str, start: u64, end: u64, part: &Path, component: &str) -> Result<(), String> {
+    let total = end - start + 1;
+    let mut last_error = String::new();
+    for attempt in 1..=4u64 {
+        if attempt > 1 { thread::sleep(Duration::from_secs(attempt - 1)); }
+        let existing = file_len(part);
+        if existing == total { return Ok(()); }
+        if existing > total { let _ = fs::remove_file(part); }
+        match download_range_attempt(app, client, url, start, end, part, component) {
+            Ok(()) => {
+                if file_len(part) == total { return Ok(()); }
+                last_error = format!("Скачано {} из {} байт", file_len(part), total);
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
-fn component_versions_inner(dir: &Path) -> Result<ComponentVersions, String> {
-    let (ytdlp, ffmpeg) = ensure_tools_inner(dir)?;
-    let ytdlp_version = tool_version(&ytdlp, &["--version"]).unwrap_or_else(|_| "неизвестно".into());
-    let ffmpeg_line = tool_version(&ffmpeg, &["-version"]).unwrap_or_else(|_| "неизвестно".into());
-    let ffmpeg_version = ffmpeg_line.strip_prefix("ffmpeg version ").unwrap_or(&ffmpeg_line).split_whitespace().next().unwrap_or(&ffmpeg_line).to_string();
-    Ok(ComponentVersions { ytdlp: ytdlp_version, ffmpeg: ffmpeg_version })
+fn download_range_attempt(app: &tauri::AppHandle, client: &reqwest::blocking::Client, url: &str, start: u64, end: u64, part: &Path, component: &str) -> Result<(), String> {
+    let total = end - start + 1;
+    let existing = file_len(part);
+    let from = start + existing;
+    let mut response = client.get(url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .header(reqwest::header::RANGE, format!("bytes={from}-{end}"))
+        .send()
+        .map_err(|e| format!("Ошибка сети: {e}"))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing == total { return Ok(()); }
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(format!("Сервер не отдал часть файла (HTTP {})", status.as_u16()));
+    }
+    let file = if existing > 0 {
+        OpenOptions::new().append(true).open(part).map_err(|e| format!("Не удалось открыть временный файл: {e}"))?
+    } else {
+        File::create(part).map_err(|e| format!("Не удалось создать временный файл: {e}"))?
+    };
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut downloaded = existing;
+    let mut last_emit = Instant::now();
+    emit_component(app, component, "download", downloaded, total);
+    loop {
+        let read = response.read(&mut buffer).map_err(|e| format!("Ошибка загрузки: {e}"))?;
+        if read == 0 { break; }
+        writer.write_all(&buffer[..read]).map_err(|e| format!("Ошибка записи: {e}"))?;
+        downloaded += read as u64;
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            emit_component(app, component, "download", downloaded, total);
+            last_emit = Instant::now();
+        }
+    }
+    writer.flush().map_err(|e| format!("Ошибка записи: {e}"))?;
+    drop(writer);
+    if downloaded != total { return Err(format!("Загрузка прервана: {downloaded} из {total} байт")); }
+    emit_component(app, component, "download", downloaded, total);
+    Ok(())
+}
+fn fetch_range(client: &reqwest::blocking::Client, url: &str, range: &str, expected: Option<u64>) -> Result<Vec<u8>, String> {
+    let response = client.get(url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .header(reqwest::header::RANGE, range)
+        .send()
+        .map_err(|e| format!("Ошибка сети: {e}"))?;
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(format!("Сервер не поддерживает докачку (HTTP {})", response.status().as_u16()));
+    }
+    let bytes = response.bytes().map_err(|e| format!("Ошибка загрузки: {e}"))?.to_vec();
+    if let Some(total) = expected {
+        if bytes.len() as u64 != total { return Err(format!("Получено {} из {} байт", bytes.len(), total)); }
+    }
+    Ok(bytes)
+}
+fn u16_at(bytes: &[u8], offset: usize) -> Result<u16, String> {
+    let slice = bytes.get(offset..offset + 2).ok_or_else(|| "Повреждён ZIP-архив".to_string())?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, String> {
+    let slice = bytes.get(offset..offset + 4).ok_or_else(|| "Повреждён ZIP-архив".to_string())?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+fn parse_eocd(tail: &[u8]) -> Result<(u16, u64, u64), String> {
+    let mut eocd = None;
+    if tail.len() >= 22 {
+        for i in (0..=tail.len() - 22).rev() {
+            if tail[i] == 0x50 && tail[i + 1] == 0x4b && tail[i + 2] == 0x05 && tail[i + 3] == 0x06 {
+                let comment_len = u16_at(tail, i + 20)? as usize;
+                if i + 22 + comment_len == tail.len() { eocd = Some(i); break; }
+            }
+        }
+    }
+    let eocd = eocd.ok_or_else(|| "Не найден конец ZIP-архива".to_string())?;
+    let entries = u16_at(tail, eocd + 10)?;
+    let cd_size = u32_at(tail, eocd + 12)? as u64;
+    let cd_offset = u32_at(tail, eocd + 16)? as u64;
+    if entries == 0xFFFF || cd_size == u32::MAX as u64 || cd_offset == u32::MAX as u64 {
+        return Err("ZIP64 не поддерживается".into());
+    }
+    Ok((entries, cd_size, cd_offset))
+}
+struct ZipEntryInfo { name: String, flags: u16, method: u16, crc: u32, compressed: u64, uncompressed: u64, local_offset: u64 }
+fn parse_central_directory(bytes: &[u8], entries: u16) -> Result<Vec<ZipEntryInfo>, String> {
+    let mut result = Vec::new();
+    let mut position = 0usize;
+    for _ in 0..entries {
+        if u32_at(bytes, position)? != 0x02014b50 { return Err("Повреждён ZIP-архив".into()); }
+        let flags = u16_at(bytes, position + 8)?;
+        let method = u16_at(bytes, position + 10)?;
+        let crc = u32_at(bytes, position + 16)?;
+        let compressed = u32_at(bytes, position + 20)? as u64;
+        let uncompressed = u32_at(bytes, position + 24)? as u64;
+        let name_len = u16_at(bytes, position + 28)? as usize;
+        let extra_len = u16_at(bytes, position + 30)? as usize;
+        let comment_len = u16_at(bytes, position + 32)? as usize;
+        let local_offset = u32_at(bytes, position + 42)? as u64;
+        let name_end = position + 46 + name_len;
+        let name = bytes.get(position + 46..name_end).ok_or_else(|| "Повреждён ZIP-архив".to_string())?;
+        result.push(ZipEntryInfo { name: String::from_utf8_lossy(name).to_string(), flags, method, crc, compressed, uncompressed, local_offset });
+        position = name_end + extra_len + comment_len;
+    }
+    Ok(result)
+}
+fn is_ffmpeg_exe(name: &str) -> bool {
+    let normalized = name.replace('\\', "/").to_ascii_lowercase();
+    normalized == "ffmpeg.exe" || normalized.ends_with("/ffmpeg.exe")
+}
+fn install_ffmpeg_partial(app: &tauri::AppHandle, client: &reqwest::blocking::Client, dir: &Path, ffmpeg: &Path) -> Result<String, String> {
+    let tail = fetch_range(client, FFMPEG_ZIP_URL, "bytes=-131072", None)?;
+    let (entries, cd_size, cd_offset) = parse_eocd(&tail)?;
+    let directory = fetch_range(client, FFMPEG_ZIP_URL, &format!("bytes={cd_offset}-{}", cd_offset + cd_size - 1), Some(cd_size))?;
+    let entry = parse_central_directory(&directory, entries)?.into_iter().find(|entry| is_ffmpeg_exe(&entry.name)).ok_or_else(|| "В архиве не найден ffmpeg.exe".to_string())?;
+    if entry.flags & 1 != 0 { return Err("ZIP-архив зашифрован".into()); }
+    if entry.method != 8 { return Err(format!("Неизвестный метод сжатия ZIP: {}", entry.method)); }
+    if entry.compressed == 0 || entry.uncompressed == 0 { return Err("Некорректный размер файла в ZIP".into()); }
+    let local = fetch_range(client, FFMPEG_ZIP_URL, &format!("bytes={}-{}", entry.local_offset, entry.local_offset + 29), Some(30))?;
+    if u32_at(&local, 0)? != 0x04034b50 { return Err("Повреждён ZIP-архив".into()); }
+    let name_len = u16_at(&local, 26)? as u64;
+    let extra_len = u16_at(&local, 28)? as u64;
+    let data_start = entry.local_offset + 30 + name_len + extra_len;
+    let data_end = data_start + entry.compressed - 1;
+    if data_end >= cd_offset { return Err("Некорректные границы файла в ZIP".into()); }
+    let part = dir.join("ffmpeg.deflate.part");
+    download_range(app, client, FFMPEG_ZIP_URL, data_start, data_end, &part, "ffmpeg")?;
+    emit_component(app, "ffmpeg", "unpack", entry.compressed, entry.compressed);
+    let temporary = dir.join("ffmpeg.new.exe");
+    let _ = fs::remove_file(&temporary);
+    let unpack_result = (|| -> Result<(), String> {
+        let source = BufReader::with_capacity(256 * 1024, File::open(&part).map_err(|e| format!("Не удалось открыть скачанный FFmpeg: {e}"))?);
+        let mut decoder = flate2::read::DeflateDecoder::new(source);
+        let mut output = BufWriter::with_capacity(256 * 1024, File::create(&temporary).map_err(|e| format!("Не удалось создать ffmpeg.exe: {e}"))?);
+        let mut crc = flate2::Crc::new();
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let read = decoder.read(&mut buffer).map_err(|e| format!("Ошибка распаковки FFmpeg: {e}"))?;
+            if read == 0 { break; }
+            crc.update(&buffer[..read]);
+            output.write_all(&buffer[..read]).map_err(|e| format!("Ошибка записи FFmpeg: {e}"))?;
+            copied += read as u64;
+        }
+        output.flush().map_err(|e| format!("Ошибка записи FFmpeg: {e}"))?;
+        drop(output);
+        if copied != entry.uncompressed { return Err(format!("Размер FFmpeg не совпал: {copied} из {}", entry.uncompressed)); }
+        if crc.sum() != entry.crc { return Err("Контрольная сумма FFmpeg не совпала".into()); }
+        Ok(())
+    })();
+    if let Err(error) = unpack_result {
+        let _ = fs::remove_file(&temporary);
+        let _ = fs::remove_file(&part);
+        return Err(error);
+    }
+    let _ = fs::remove_file(&part);
+    replace_file(&temporary, ffmpeg)?;
+    let version = tool_version(ffmpeg, &["-version"]).map_err(|e| format!("FFmpeg скачан, но не запускается: {e}"))?;
+    mark_ready(dir, "ffmpeg", ffmpeg, &version);
+    emit_component(app, "ffmpeg", "done", entry.compressed, entry.compressed);
+    Ok(version)
+}
+fn install_ffmpeg_full(app: &tauri::AppHandle, client: &reqwest::blocking::Client, dir: &Path, ffmpeg: &Path) -> Result<String, String> {
+    let archive_path = dir.join("ffmpeg-full.zip");
+    download_whole(app, client, FFMPEG_ZIP_URL, &archive_path, "ffmpeg", None)?;
+    emit_component(app, "ffmpeg", "unpack", 0, 0);
+    let mut archive = zip::ZipArchive::new(File::open(&archive_path).map_err(|e| format!("Не удалось открыть ZIP: {e}"))?).map_err(|e| format!("Не удалось прочитать ZIP: {e}"))?;
+    let name = archive.file_names().filter_map(|name| name.ok()).find(|name| is_ffmpeg_exe(name)).map(|name| name.to_string()).ok_or_else(|| "В архиве не найден ffmpeg.exe".to_string())?;
+    let temporary = dir.join("ffmpeg.new.exe");
+    let _ = fs::remove_file(&temporary);
+    let unpack_result = (|| -> Result<(), String> {
+        let mut entry = archive.by_name(&name).map_err(|e| format!("Не удалось открыть ffmpeg.exe в ZIP: {e}"))?;
+        let expected_size = entry.size();
+        let expected_crc = entry.crc32();
+        let mut output = BufWriter::with_capacity(256 * 1024, File::create(&temporary).map_err(|e| format!("Не удалось создать ffmpeg.exe: {e}"))?);
+        let mut crc = flate2::Crc::new();
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let read = entry.read(&mut buffer).map_err(|e| format!("Ошибка распаковки FFmpeg: {e}"))?;
+            if read == 0 { break; }
+            crc.update(&buffer[..read]);
+            output.write_all(&buffer[..read]).map_err(|e| format!("Ошибка записи FFmpeg: {e}"))?;
+            copied += read as u64;
+        }
+        output.flush().map_err(|e| format!("Ошибка записи FFmpeg: {e}"))?;
+        drop(output);
+        if copied != expected_size { return Err(format!("Размер FFmpeg не совпал: {copied} из {expected_size}")); }
+        if crc.sum() != expected_crc { return Err("Контрольная сумма FFmpeg не совпала".into()); }
+        Ok(())
+    })();
+    drop(archive);
+    if let Err(error) = unpack_result {
+        let _ = fs::remove_file(&temporary);
+        let _ = fs::remove_file(&archive_path);
+        return Err(error);
+    }
+    let _ = fs::remove_file(&archive_path);
+    let _ = fs::remove_file(dir.join("ffmpeg.deflate.part"));
+    replace_file(&temporary, ffmpeg)?;
+    let version = tool_version(ffmpeg, &["-version"]).map_err(|e| format!("FFmpeg скачан, но не запускается: {e}"))?;
+    mark_ready(dir, "ffmpeg", ffmpeg, &version);
+    emit_component(app, "ffmpeg", "done", 0, 0);
+    Ok(version)
+}
+fn ensure_ytdlp(app: &tauri::AppHandle, client: &reqwest::blocking::Client, dir: &Path) -> Result<PathBuf, String> {
+    let ytdlp = dir.join("yt-dlp.exe");
+    if cached_version(dir, "yt-dlp", &ytdlp).is_some() { return Ok(ytdlp); }
+    if ytdlp.exists() {
+        if let Ok(version) = tool_version(&ytdlp, &["--version"]) {
+            mark_ready(dir, "yt-dlp", &ytdlp, &version);
+            return Ok(ytdlp);
+        }
+        let _ = fs::remove_file(&ytdlp);
+    }
+    let _ = fs::remove_file(part_path(&ytdlp));
+    emit_component(app, "ytdlp", "check", 0, 0);
+    download_whole(app, client, YTDLP_URL, &ytdlp, "ytdlp", None).map_err(|e| format!("Не удалось скачать yt-dlp: {e}"))?;
+    emit_component(app, "ytdlp", "unpack", 0, 0);
+    let version = tool_version(&ytdlp, &["--version"]).map_err(|e| format!("yt-dlp скачан, но не запускается: {e}"))?;
+    mark_ready(dir, "yt-dlp", &ytdlp, &version);
+    emit_component(app, "ytdlp", "done", 0, 0);
+    Ok(ytdlp)
+}
+fn install_ffmpeg(app: &tauri::AppHandle, client: &reqwest::blocking::Client, dir: &Path, force: bool) -> Result<String, String> {
+    let ffmpeg = dir.join("ffmpeg.exe");
+    if !force {
+        if cached_version(dir, "ffmpeg", &ffmpeg).is_some() { return Ok(String::new()); }
+        if ffmpeg.exists() {
+            if let Ok(version) = tool_version(&ffmpeg, &["-version"]) {
+                mark_ready(dir, "ffmpeg", &ffmpeg, &version);
+                return Ok(version);
+            }
+            let _ = fs::remove_file(&ffmpeg);
+        }
+    }
+    let _ = fs::remove_file(dir.join("ffmpeg.zip"));
+    let old_ffmpeg = dir.join("ffmpeg.exe.old");
+    if !ffmpeg.exists() && old_ffmpeg.exists() {
+        let _ = fs::rename(&old_ffmpeg, &ffmpeg);
+    } else {
+        let _ = fs::remove_file(&old_ffmpeg);
+    }
+    let _ = fs::remove_dir_all(dir.join("ffmpeg-temp"));
+    emit_component(app, "ffmpeg", "check", 0, 0);
+    let result = install_ffmpeg_partial(app, client, dir, &ffmpeg).or_else(|partial_error| {
+        install_ffmpeg_full(app, client, dir, &ffmpeg).map_err(|full_error| format!("{partial_error}; резервная загрузка: {full_error}"))
+    });
+    match result {
+        Ok(version) => Ok(version),
+        Err(error) => { emit_component(app, "ffmpeg", "done", 0, 0); Err(error) }
+    }
+}
+fn acquire_tools_lock(app: &tauri::AppHandle, dir: &Path) -> Result<File, String> {
+    let path = dir.join(".tools.lock");
+    let file = OpenOptions::new().create(true).read(true).write(true).open(&path).map_err(|e| format!("Не удалось открыть файл блокировки: {e}"))?;
+    if file.try_lock_exclusive().is_err() {
+        emit_component(app, "tools", "wait", 0, 0);
+        file.lock_exclusive().map_err(|e| format!("Не удалось заблокировать папку компонентов: {e}"))?;
+        emit_component(app, "tools", "done", 0, 0);
+    }
+    Ok(file)
+}
+fn ensure_tools_inner(app: &tauri::AppHandle, dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let _process_guard = acquire_tools_lock(app, dir)?;
+    let _thread_guard = TOOLS_LOCK.lock().map_err(|e| e.to_string())?;
+    let client = http_client()?;
+    let (ytdlp_result, ffmpeg_result) = thread::scope(|scope| {
+        let ytdlp = scope.spawn(|| ensure_ytdlp(app, &client, dir));
+        let ffmpeg = scope.spawn(|| install_ffmpeg(app, &client, dir, false));
+        (ytdlp.join(), ffmpeg.join())
+    });
+    let ytdlp_result = ytdlp_result.map_err(|_| "Загрузка yt-dlp завершилась с ошибкой".to_string())?;
+    let ffmpeg_result = ffmpeg_result.map_err(|_| "Загрузка FFmpeg завершилась с ошибкой".to_string())?;
+    match (ytdlp_result, ffmpeg_result) {
+        (Err(ytdlp), Err(ffmpeg)) => Err(format!("yt-dlp: {ytdlp}; FFmpeg: {ffmpeg}")),
+        (Err(ytdlp), _) => Err(ytdlp),
+        (_, Err(ffmpeg)) => Err(ffmpeg),
+        (Ok(ytdlp), Ok(_)) => Ok((ytdlp, dir.join("ffmpeg.exe"))),
+    }
+}
+fn normalize_ffmpeg_version(line: &str) -> String {
+    line.strip_prefix("ffmpeg version ").unwrap_or(line).split_whitespace().next().unwrap_or(line).to_string()
+}
+fn component_versions_inner(app: &tauri::AppHandle, dir: &Path) -> Result<ComponentVersions, String> {
+    let (ytdlp, ffmpeg) = ensure_tools_inner(app, dir)?;
+    let ytdlp_version = cached_version(dir, "yt-dlp", &ytdlp)
+        .or_else(|| tool_version(&ytdlp, &["--version"]).ok())
+        .unwrap_or_else(|| "неизвестно".into());
+    let ffmpeg_line = cached_version(dir, "ffmpeg", &ffmpeg)
+        .or_else(|| tool_version(&ffmpeg, &["-version"]).ok())
+        .unwrap_or_else(|| "неизвестно".into());
+    Ok(ComponentVersions { ytdlp: ytdlp_version, ffmpeg: normalize_ffmpeg_version(&ffmpeg_line) })
 }
 #[tauri::command]
 async fn ensure_tools(app: tauri::AppHandle) -> Result<String, String> {
     let dir = tools_dir(&app)?;
-    tauri::async_runtime::spawn_blocking(move || ensure_tools_inner(&dir).map(|_| "yt-dlp и FFmpeg готовы".to_string())).await.map_err(|e| e.to_string())?
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || ensure_tools_inner(&handle, &dir).map(|_| "yt-dlp и FFmpeg готовы".to_string())).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn get_component_versions(app: tauri::AppHandle) -> Result<ComponentVersions, String> {
     let dir = tools_dir(&app)?;
-    tauri::async_runtime::spawn_blocking(move || component_versions_inner(&dir)).await.map_err(|e| e.to_string())?
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || component_versions_inner(&handle, &dir)).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn update_ytdlp(app: tauri::AppHandle) -> Result<String, String> {
     let dir = tools_dir(&app)?;
+    let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (ytdlp, _) = ensure_tools_inner(&dir)?;
-        let out = Command::new(ytdlp).arg("-U").output().map_err(|e| format!("Не удалось запустить yt-dlp: {e}"))?;
+        let (ytdlp, _) = ensure_tools_inner(&handle, &dir)?;
+        let out = hidden_command(&ytdlp).arg("-U").output().map_err(|e| format!("Не удалось запустить yt-dlp: {e}"))?;
         let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim().to_string();
-        if out.status.success() { Ok(if text.is_empty() { "yt-dlp обновлён".to_string() } else { text }) }
-        else { Err(if text.is_empty() { "Не удалось обновить yt-dlp".to_string() } else { text }) }
+        if out.status.success() {
+            if let Ok(version) = tool_version(&ytdlp, &["--version"]) { mark_ready(&dir, "yt-dlp", &ytdlp, &version); }
+            Ok(if text.is_empty() { "yt-dlp обновлён".to_string() } else { text })
+        } else {
+            Err(if text.is_empty() { "Не удалось обновить yt-dlp".to_string() } else { text })
+        }
     }).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn update_ffmpeg(app: tauri::AppHandle) -> Result<String, String> {
     let dir = tools_dir(&app)?;
+    let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        {
-            let _guard = TOOLS_LOCK.get_or_init(|| Mutex::new(())).lock().map_err(|e| e.to_string())?;
-            install_ffmpeg(&dir, true)?;
-        }
-        Ok(component_versions_inner(&dir)?.ffmpeg)
+        let _process_guard = acquire_tools_lock(&handle, &dir)?;
+        let _thread_guard = TOOLS_LOCK.lock().map_err(|e| e.to_string())?;
+        let client = http_client()?;
+        let version = install_ffmpeg(&handle, &client, &dir, true)?;
+        Ok(normalize_ffmpeg_version(&version))
     }).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn get_video_info(app: tauri::AppHandle, url: String) -> Result<VideoInfo, String> {
     if url.trim().is_empty() { return Err("Вставь ссылку на видео".into()); }
     let dir = tools_dir(&app)?;
+    let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (exe, _) = ensure_tools_inner(&dir)?;
-        let out = Command::new(exe).args(["--dump-single-json", "--no-warnings", "--no-playlist", &url]).output().map_err(|e| e.to_string())?;
+        let (exe, _) = ensure_tools_inner(&handle, &dir)?;
+        let out = hidden_command(&exe).args(["--dump-single-json", "--no-warnings", "--no-playlist", &url]).output().map_err(|e| e.to_string())?;
         if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).to_string()); }
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("Не удалось разобрать ответ yt-dlp: {e}"))?;
         let mut formats = Vec::new();
@@ -178,10 +550,12 @@ async fn get_video_info(app: tauri::AppHandle, url: String) -> Result<VideoInfo,
 #[tauri::command]
 async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, options: DownloadOptions) -> Result<String, String> {
     if options.url.trim().is_empty() { return Err("Сначала вставь ссылку".into()); }
-    let dir = tools_dir(&app)?; let (exe, ffmpeg) = ensure_tools_inner(&dir)?;
+    let dir = tools_dir(&app)?;
+    let handle = app.clone();
+    let (exe, ffmpeg) = tauri::async_runtime::spawn_blocking(move || ensure_tools_inner(&handle, &dir)).await.map_err(|e| e.to_string())??;
     let out_dir = PathBuf::from(&options.folder); fs::create_dir_all(&out_dir).map_err(|e| format!("Не удалось создать папку: {e}"))?;
     let id = format!("job-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
-    let mut cmd = Command::new(exe); cmd.arg("--newline").arg("--no-warnings").arg("--ffmpeg-location").arg(ffmpeg).arg("-o").arg(out_dir.join("%(title)s.%(ext)s"));
+    let mut cmd = hidden_command(&exe); cmd.arg("--newline").arg("--no-warnings").arg("--ffmpeg-location").arg(ffmpeg).arg("-o").arg(out_dir.join("%(title)s.%(ext)s"));
     if options.mode == "audio" { cmd.args(["-x", "--audio-format", &options.quality, "--audio-quality", "0"]); }
     else { let format = match options.quality.as_str() { "2160p" => "bestvideo[height<=2160]+bestaudio/best[height<=2160]", "1440p" => "bestvideo[height<=1440]+bestaudio/best[height<=1440]", "1080p" => "bestvideo[height<=1080]+bestaudio/best[height<=1080]", "720p" => "bestvideo[height<=720]+bestaudio/best[height<=720]", "480p" => "bestvideo[height<=480]+bestaudio/best[height<=480]", "360p" => "bestvideo[height<=360]+bestaudio/best[height<=360]", _ => "bestvideo+bestaudio/best" }; cmd.args(["-f", format]); }
     if options.subs { cmd.args(["--write-subs", "--write-auto-subs", "--sub-langs", "all,-live_chat"]); }

@@ -10,3 +10,4 @@
 .navdot{width:7px;height:7px;border-radius:50%;background:#ffcf6e;display:inline-block;margin-left:2px}
 .setting small{overflow-wrap:anywhere}
 .setting>div{min-width:0}
+.status{max-width:min(56vw,560px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

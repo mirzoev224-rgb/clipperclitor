@@ -21,12 +21,19 @@ type Info = {
 type Log = { id: string; line: string };
 type Job = { id: string; url: string; name: string; status: string; logs: string[] };
 type ComponentVersions = { ytdlp: string; ffmpeg: string };
+type ComponentProgress = { component: string; stage: string; downloaded: number; total: number };
 type UpdateInfo = { version: string; body?: string | null; date?: string | null };
 
 const fmt = (s: number | null) => {
   if (s == null) return '—';
   const n = Math.floor(s);
   return `${String(Math.floor(n / 3600)).padStart(2, '0')}:${String(Math.floor((n % 3600) / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
+};
+
+const fmtSize = (bytes: number) => {
+  if (!bytes) return '0 МБ';
+  const mb = bytes / (1024 * 1024);
+  return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1).replace('.', ',')} МБ`;
 };
 
 function App() {
@@ -45,6 +52,7 @@ function App() {
   const [extras, setExtras] = useState({ subs: false, thumb: false, metadata: true, sponsor: false });
   const [jobs, setJobs] = useState<Job[]>([]);
   const [tools, setTools] = useState('Проверка компонентов…');
+  const [componentProgress, setComponentProgress] = useState<Record<string, ComponentProgress>>({});
 
   // Обновления приложения
   const [appVersion, setAppVersion] = useState('');
@@ -64,20 +72,32 @@ function App() {
   const [updatingFf, setUpdatingFf] = useState(false);
 
   useEffect(() => {
-    invoke<string>('ensure_tools').then(setTools).catch((e) => setTools('Ошибка компонентов: ' + e));
+    invoke<string>('ensure_tools')
+      .then((msg) => { setTools(msg); setComponentProgress({}); })
+      .catch((e) => { setTools('Ошибка компонентов: ' + e); setComponentProgress({}); });
     getVersion().then(setAppVersion).catch(() => setAppVersion(''));
   }, []);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let unlistenDone: (() => void) | undefined;
+    let unlistenComponents: (() => void) | undefined;
     listen<Log>('download-output', (e) => {
       setJobs((old) => old.map((j) => (j.id === e.payload.id ? { ...j, logs: [...j.logs.slice(-80), e.payload.line] } : j)));
     }).then((f) => (unlisten = f));
     listen<{ id: string; success: boolean }>('download-finished', (e) => {
       setJobs((old) => old.map((j) => (j.id === e.payload.id ? { ...j, status: e.payload.success ? 'Готово' : 'Завершено с ошибкой' } : j)));
     }).then((f) => (unlistenDone = f));
-    return () => { unlisten?.(); unlistenDone?.(); };
+    listen<ComponentProgress>('component-progress', (e) => {
+      const progress = e.payload;
+      setComponentProgress((old) => {
+        const next = { ...old };
+        if (progress.stage === 'done') delete next[progress.component];
+        else next[progress.component] = progress;
+        return next;
+      });
+    }).then((f) => (unlistenComponents = f));
+    return () => { unlisten?.(); unlistenDone?.(); unlistenComponents?.(); };
   }, []);
 
   // Тихая автопроверка обновлений при запуске
@@ -94,6 +114,25 @@ function App() {
   const updatePercent = updateProgress && updateProgress.total > 0
     ? Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))
     : 0;
+  const componentsLabel = useMemo(() => {
+    const active = Object.entries(componentProgress);
+    if (!active.length) return tools;
+    const names: Record<string, string> = { ytdlp: 'yt-dlp', ffmpeg: 'FFmpeg' };
+    return active.map(([key, progress]) => {
+      const name = names[key] ?? key;
+      if (key === 'tools' && progress.stage === 'wait') return 'Ожидание другой копии Clipper…';
+      if (progress.stage === 'download') {
+        if (progress.total > 0) {
+          const percent = Math.min(100, Math.floor((progress.downloaded / progress.total) * 100));
+          return `${name}: ${percent}% (${fmtSize(progress.downloaded)} из ${fmtSize(progress.total)})`;
+        }
+        return `${name}: ${fmtSize(progress.downloaded)}`;
+      }
+      if (progress.stage === 'unpack') return `Установка ${name}…`;
+      if (progress.stage === 'check') return `Проверка ${name}…`;
+      return `${name}…`;
+    }).join(' · ');
+  }, [componentProgress, tools]);
 
   async function analyze() {
     setError('');
@@ -208,8 +247,11 @@ function App() {
       const v = await invoke<ComponentVersions>('get_component_versions');
       setYtVersion(v.ytdlp);
       setFfVersion(v.ffmpeg);
+      setTools('yt-dlp и FFmpeg готовы');
     } catch (e) {
       setYtStatus('Не удалось получить версии компонентов: ' + String(e));
+    } finally {
+      setComponentProgress({});
     }
   }
 
@@ -222,26 +264,30 @@ function App() {
       const v = await invoke<ComponentVersions>('get_component_versions');
       setYtVersion(v.ytdlp);
       setFfVersion(v.ffmpeg);
+      setTools('yt-dlp и FFmpeg готовы');
     } catch (e) {
       setYtStatus('Ошибка обновления yt-dlp: ' + String(e));
     } finally {
       setUpdatingYt(false);
+      setComponentProgress({});
     }
   }
 
   async function updateFfmpeg() {
     setUpdatingFf(true);
-    setFfStatus('Скачивание и установка FFmpeg (~110 МБ)…');
+    setFfStatus('Скачивание и установка FFmpeg (~40 МБ)…');
     try {
       const version = await invoke<string>('update_ffmpeg');
       setFfStatus('FFmpeg обновлён: ' + version);
       const v = await invoke<ComponentVersions>('get_component_versions');
       setYtVersion(v.ytdlp);
       setFfVersion(v.ffmpeg);
+      setTools('yt-dlp и FFmpeg готовы');
     } catch (e) {
       setFfStatus('Ошибка обновления FFmpeg: ' + String(e));
     } finally {
       setUpdatingFf(false);
+      setComponentProgress({});
     }
   }
 
@@ -257,7 +303,7 @@ function App() {
           <div><b>Clipper</b><small>Загрузчик на базе yt-dlp</small></div>
         </div>
         <div className="topright">
-          <span className="status"><i /> {tools}</span>
+          <span className="status" title={componentsLabel}><i /> {componentsLabel}</span>
           <button className="iconbtn" onClick={() => setPage('settings')}><Settings size={17} /> Настройки</button>
         </div>
       </header>
@@ -435,13 +481,19 @@ function App() {
               {ffStatus && <small>{ffStatus}</small>}
             </div>
             <button className="soft" onClick={updateFfmpeg} disabled={updatingFf}>
-              {updatingFf ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />} Переустановить (~110 МБ)
+              {updatingFf ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />} Переустановить (~40 МБ)
             </button>
           </div>
 
           <div className="setting">
             <div><b>Системные компоненты</b><small>{tools}</small></div>
-            <button className="soft" onClick={() => { setTools('Проверка…'); invoke<string>('ensure_tools').then(setTools).catch((e) => setTools(String(e))); }}>Проверить / установить</button>
+            <button className="soft" onClick={() => {
+              setTools('Проверка…');
+              setComponentProgress({});
+              invoke<string>('ensure_tools')
+                .then((msg) => { setTools(msg); setComponentProgress({}); })
+                .catch((e) => { setTools('Ошибка компонентов: ' + e); setComponentProgress({}); });
+            }}>Проверить / установить</button>
           </div>
           <div className="setting">
             <div><b>Рабочая папка</b><small>Выбирается на главном экране перед загрузкой.</small></div>
