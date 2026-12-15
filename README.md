@@ -1,4 +1,4 @@
-# Clipper — рабочий MVP
+# ClipperClitor — рабочий MVP
 
 Графическая оболочка для yt-dlp под Windows: React + Tauri 2 + Rust.
 
@@ -11,16 +11,16 @@
 - Субтитры, обложка, метаданные и SponsorBlock.
 - Очередь задач, вывод консоли и отмена активной загрузки.
 - Автоматическая загрузка `yt-dlp.exe` и FFmpeg essentials build при первом запуске.
-- Автообновление самого Clipper через GitHub Releases (Tauri Updater).
+- Автообновление самого ClipperClitor через GitHub Releases (Tauri Updater).
 - Кнопки обновления yt-dlp и переустановки FFmpeg в настройках.
 
 ## Обновления
 
 В разделе «Настройки» есть:
 
-- **Обновления Clipper** — проверка новой версии на GitHub, просмотр заметок к релизу, скачивание и установка с прогрессом.
+- **Обновления ClipperClitor** — проверка новой версии на GitHub, просмотр заметок к релизу, скачивание и установка с прогрессом.
 - **yt-dlp** — кнопка «Обновить» запускает `yt-dlp -U`.
-- **FFmpeg** — кнопка «Переустановить» скачивает свежий essentials build (~110 МБ). Активные загрузки лучше остановить.
+- **FFmpeg** — кнопка «Переустановить» скачивает свежий essentials build (~40 МБ). Активные загрузки лучше остановить.
 
 При запуске приложение один раз в фоне проверяет обновления. Если новая версия есть, в меню «Все настройки» появляется жёлтая точка.
 
@@ -76,8 +76,8 @@ npm run tauri build
 
 Результат:
 
-- `src-tauri\target\release\clipper.exe` — portable exe.
-- `src-tauri\target\release\bundle\nsis\Clipper_<version>_x64-setup.exe` — установщик.
+- `src-tauri\target\release\ClipperClitor.exe` — portable exe.
+- `src-tauri\target\release\bundle\nsis\ClipperClitor_<version>_x64-setup.exe` — установщик.
 - `.sig` и `latest.json` — артефакты автообновления (для GitHub Releases).
 
 Только портативный exe, без установщика:

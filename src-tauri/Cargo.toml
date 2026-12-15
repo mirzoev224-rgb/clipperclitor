@@ -1,8 +1,8 @@
 [package]
 name = "clipper"
-version = "0.2.3"
-description = "A friendly desktop interface for yt-dlp"
-authors = ["Clipper"]
+version = "0.2.4"
+description = "ClipperClitor — a friendly desktop interface for yt-dlp"
+authors = ["ClipperClitor"]
 edition = "2021"
 
 [build-dependencies]

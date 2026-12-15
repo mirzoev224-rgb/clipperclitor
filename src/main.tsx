@@ -120,7 +120,7 @@ function App() {
     const names: Record<string, string> = { ytdlp: 'yt-dlp', ffmpeg: 'FFmpeg' };
     return active.map(([key, progress]) => {
       const name = names[key] ?? key;
-      if (key === 'tools' && progress.stage === 'wait') return 'Ожидание другой копии Clipper…';
+      if (key === 'tools' && progress.stage === 'wait') return 'Ожидание другой копии ClipperClitor…';
       if (progress.stage === 'download') {
         if (progress.total > 0) {
           const percent = Math.min(100, Math.floor((progress.downloaded / progress.total) * 100));
@@ -299,8 +299,8 @@ function App() {
     <div className="shell">
       <header>
         <div className="brand">
-          <div className="logo">C</div>
-          <div><b>Clipper</b><small>Загрузчик на базе yt-dlp</small></div>
+          <div className="logo">CC</div>
+          <div><b>ClipperClitor</b><small>Загрузчик на базе yt-dlp</small></div>
         </div>
         <div className="topright">
           <span className="status" title={componentsLabel}><i /> {componentsLabel}</span>
@@ -437,7 +437,7 @@ function App() {
 
           <div className="setting">
             <div>
-              <b>Обновления Clipper</b>
+              <b>Обновления ClipperClitor</b>
               <small>Текущая версия: {appVersion || '…'}</small>
               {updateStatus && <small>{updateStatus}</small>}
             </div>
@@ -501,11 +501,11 @@ function App() {
           <div className="setting">
             <div><b>Диагностика</b><small>В случае ошибки сохрани текст из очереди загрузок.</small></div>
           </div>
-          <p className="disclaimer">Clipper использует yt-dlp и FFmpeg как отдельные компоненты. Скачивай только тот контент, на который у тебя есть права или разрешение.</p>
+          <p className="disclaimer">ClipperClitor использует yt-dlp и FFmpeg как отдельные компоненты. Скачивай только тот контент, на который у тебя есть права или разрешение.</p>
         </section>
       )}
 
-      <footer>Clipper {appVersion || '0.2.0'} · Неофициальный графический интерфейс для yt-dlp</footer>
+      <footer>ClipperClitor {appVersion || '0.2.4'} · Неофициальный графический интерфейс для yt-dlp</footer>
     </div>
   );
 }

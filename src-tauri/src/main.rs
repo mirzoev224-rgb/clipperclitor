@@ -68,7 +68,7 @@ fn mark_ready(dir: &Path, name: &str, exe: &Path, version: &str) {
 }
 fn http_client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
-        .user_agent(format!("Clipper/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("ClipperClitor/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(900))
         .build()
