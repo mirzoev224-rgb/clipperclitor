@@ -380,7 +380,7 @@ function App() {
               <button className={mode === 'video' ? 'selected' : ''} onClick={() => { setMode('video'); setQuality('best'); }}><Video size={17} /> Видео</button>
               <button className={mode === 'audio' ? 'selected' : ''} onClick={() => { setMode('audio'); setQuality('mp3'); }}><Music2 size={17} /> Аудио</button>
             </div>
-            <div className="sectionhead"><b>{mode === 'video' ? 'Качество видео' : 'Формат аудио'}</b><span>Доступность зависит от источника</span></div>
+            <div className="sectionhead"><b>{mode === 'video' ? 'Качество видео' : 'Формат аудио'}</b></div>
             <div className="quality">
               {qOptions.map(([v, t]) => (
                 <button key={v} className={quality === v ? 'chosen' : ''} onClick={() => setQuality(v)}>{t}{quality === v && <Check size={14} />}</button>
@@ -540,17 +540,11 @@ function App() {
                 .catch((e) => { setTools('Ошибка компонентов: ' + e); setComponentProgress({}); });
             }}>Проверить / установить</button>
           </div>
-          <div className="setting">
-            <div><b>Рабочая папка</b><small>Выбирается на главном экране перед загрузкой.</small></div>
-          </div>
-          <div className="setting">
-            <div><b>Диагностика</b><small>В случае ошибки сохрани текст из очереди загрузок.</small></div>
-          </div>
-          <p className="disclaimer">ClipperClitor использует yt-dlp и FFmpeg как отдельные компоненты. Скачивай только тот контент, на который у тебя есть права или разрешение.</p>
+          <p className="disclaimer">Братик, скачивай все что хочешь короче</p>
         </section>
       )}
 
-      <footer>ClipperClitor {appVersion || '0.2.8'} · Неофициальный графический интерфейс для yt-dlp</footer>
+      <footer>ClipperClitor {appVersion || '0.2.9'} · Неофициальный графический интерфейс для yt-dlp</footer>
     </div>
   );
 }
