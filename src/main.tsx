@@ -389,7 +389,7 @@ function App() {
 
             {mode === 'video' && (
               <>
-                <div className="sectionhead trimhead"><b><Video size={16} /> Формат видео</b><span>Размер — оценка для выбранного качества</span></div>
+                <div className="sectionhead trimhead"><b><Video size={16} /> Формат видео</b></div>
                 <div className="formats">
                   {(['mp4', 'webm'] as const).map((c) => {
                     const size = fmtEstimate(info?.sizes?.[c]?.[quality]);
@@ -550,7 +550,7 @@ function App() {
         </section>
       )}
 
-      <footer>ClipperClitor {appVersion || '0.2.7'} · Неофициальный графический интерфейс для yt-dlp</footer>
+      <footer>ClipperClitor {appVersion || '0.2.8'} · Неофициальный графический интерфейс для yt-dlp</footer>
     </div>
   );
 }
