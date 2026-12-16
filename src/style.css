@@ -11,3 +11,9 @@
 .setting small{overflow-wrap:anywhere}
 .setting>div{min-width:0}
 .status{max-width:min(56vw,560px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.formats{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.formats button{background:#111823;border:1px solid #303b4c;color:#dce5f2;border-radius:9px;padding:11px 8px;font:600 12px Inter;cursor:pointer;display:flex;justify-content:center;align-items:center;gap:7px}
+.formats button.chosen{background:#263b59;border-color:#78a7f1;color:#e9f3ff}
+.formats button small{font-size:10px;font-weight:400;color:#93a1b5}
+.formats button.chosen small{color:#c2d7f7}
+@media(max-width:600px){.formats{grid-template-columns:1fr}}

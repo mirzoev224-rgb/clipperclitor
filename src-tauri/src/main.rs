@@ -19,7 +19,7 @@ static TOOLS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct AppState { jobs: Mutex<HashMap<String, Arc<AtomicBool>>>, children: Mutex<HashMap<String, Arc<Mutex<Child>>>> }
-#[derive(Serialize)] struct VideoInfo { title: String, duration: Option<f64>, thumbnail: Option<String>, formats: Vec<FormatInfo> }
+#[derive(Serialize)] struct VideoInfo { title: String, duration: Option<f64>, thumbnail: Option<String>, formats: Vec<FormatInfo>, sizes: HashMap<String, HashMap<String, Option<u64>>> }
 #[derive(Serialize)] struct FormatInfo { format_id: String, ext: String, height: Option<u32>, resolution: Option<String>, note: Option<String> }
 #[derive(Serialize)] struct ComponentVersions { ytdlp: String, ffmpeg: String }
 
@@ -37,6 +37,98 @@ fn hidden_command(program: &Path) -> Command {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+fn video_format(quality: &str, container: &str) -> String {
+    let limit = match quality {
+        "2160p" => "[height<=2160]",
+        "1440p" => "[height<=1440]",
+        "1080p" => "[height<=1080]",
+        "720p" => "[height<=720]",
+        "480p" => "[height<=480]",
+        "360p" => "[height<=360]",
+        _ => "",
+    };
+    if container == "webm" {
+        format!("bestvideo[ext=webm]{limit}+bestaudio[ext=webm]/bestvideo[ext=webm]{limit}+bestaudio[acodec=opus]/best[ext=webm]{limit}/bestvideo[vcodec^=vp9]{limit}+bestaudio[acodec=opus]/bestvideo[vcodec^=vp09]{limit}+bestaudio[acodec=opus]")
+    } else {
+        format!("bestvideo[ext=mp4]{limit}+bestaudio[ext=m4a]/bestvideo[ext=mp4]{limit}+bestaudio/best[ext=mp4]{limit}/bestvideo{limit}+bestaudio/best{limit}")
+    }
+}
+fn format_ext(f: &serde_json::Value) -> &str { f.get("ext").and_then(|x| x.as_str()).unwrap_or("") }
+fn format_height(f: &serde_json::Value) -> u64 { f.get("height").and_then(|x| x.as_u64()).unwrap_or(0) }
+fn format_tbr(f: &serde_json::Value) -> f64 { f.get("tbr").and_then(|x| x.as_f64()).or_else(|| f.get("abr").and_then(|x| x.as_f64())).unwrap_or(0.0) }
+fn format_codec_rank(f: &serde_json::Value) -> u64 {
+    let v = f.get("vcodec").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+    if v.starts_with("av01") || v.starts_with("av1") { 3 } else if v.contains("vp9") || v.contains("vp09") { 2 } else if v.contains("avc") || v.contains("h264") { 1 } else { 0 }
+}
+fn format_direct(f: &serde_json::Value) -> u64 {
+    let p = f.get("protocol").and_then(|x| x.as_str()).unwrap_or("");
+    if p.contains("m3u8") || p.contains("hls") { 0 } else { 1 }
+}
+fn format_score(f: &serde_json::Value) -> (u64, u64, u64, u64) {
+    (format_height(f), format_codec_rank(f), format_direct(f), (format_tbr(f) * 1000.0) as u64)
+}
+fn format_size_bytes(f: &serde_json::Value, duration: Option<f64>) -> Option<u64> {
+    let direct = f.get("filesize").and_then(|x| x.as_u64())
+        .or_else(|| f.get("filesize_approx").and_then(|x| x.as_u64()))
+        .or_else(|| f.get("filesize_approx").and_then(|x| x.as_f64()).map(|v| v as u64));
+    if let Some(v) = direct.filter(|v| *v > 0) { return Some(v); }
+    let url = f.get("url").and_then(|x| x.as_str()).unwrap_or("");
+    for marker in ["clen=", "clen%3D", "clen%3d"] {
+        if let Some(pos) = url.find(marker) {
+            let digits: String = url[pos + marker.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() { if v > 0 { return Some(v); } }
+        }
+    }
+    let tbr = format_tbr(f);
+    let dur = duration.or_else(|| f.get("duration").and_then(|x| x.as_f64()))?;
+    if tbr <= 0.0 || dur <= 0.0 { return None; }
+    Some((tbr * 1000.0 / 8.0 * dur) as u64)
+}
+fn format_vcodec(f: &serde_json::Value) -> String { f.get("vcodec").and_then(|x| x.as_str()).unwrap_or("none").to_ascii_lowercase() }
+fn format_acodec(f: &serde_json::Value) -> String { f.get("acodec").and_then(|x| x.as_str()).unwrap_or("none").to_ascii_lowercase() }
+fn best_video_format<'a>(formats: &'a [serde_json::Value], cap: u64, pred: impl Fn(&serde_json::Value) -> bool) -> Option<&'a serde_json::Value> {
+    formats.iter().filter(|f| {
+        let v = format_vcodec(f); let a = format_acodec(f);
+        v != "none" && a == "none" && format_height(f) <= cap && pred(f)
+    }).max_by_key(|f| format_score(f))
+}
+fn best_muxed_format<'a>(formats: &'a [serde_json::Value], cap: u64, pred: impl Fn(&serde_json::Value) -> bool) -> Option<&'a serde_json::Value> {
+    formats.iter().filter(|f| {
+        let v = format_vcodec(f); let a = format_acodec(f);
+        v != "none" && a != "none" && format_height(f) <= cap && pred(f)
+    }).max_by_key(|f| format_score(f))
+}
+fn best_audio_format<'a>(formats: &'a [serde_json::Value], pred: impl Fn(&serde_json::Value) -> bool) -> Option<&'a serde_json::Value> {
+    formats.iter().filter(|f| format_vcodec(f) == "none" && format_acodec(f) != "none" && pred(f))
+        .max_by_key(|f| (format_tbr(f) * 1000.0) as u64)
+}
+fn combined_size(video: Option<&serde_json::Value>, audio: Option<&serde_json::Value>, duration: Option<f64>) -> Option<u64> {
+    let vs = format_size_bytes(video?, duration)?;
+    let asz = audio.and_then(|a| format_size_bytes(a, duration)).unwrap_or(0);
+    Some(vs + asz)
+}
+fn estimate_size(formats: &[serde_json::Value], container: &str, limit: Option<u64>, duration: Option<f64>) -> Option<u64> {
+    let cap = limit.unwrap_or(u64::MAX);
+    if container == "webm" {
+        let audio_webm = best_audio_format(formats, |f| format_ext(f) == "webm");
+        let audio_opus = || best_audio_format(formats, |f| format_acodec(f).starts_with("opus"));
+        let video_webm = best_video_format(formats, cap, |f| format_ext(f) == "webm");
+        if let Some(size) = combined_size(video_webm, audio_webm.or_else(|| audio_opus()), duration) { return Some(size); }
+        let muxed_webm = best_muxed_format(formats, cap, |f| format_ext(f) == "webm");
+        if let Some(size) = muxed_webm.and_then(|m| format_size_bytes(m, duration)) { return Some(size); }
+        let video_vp9 = best_video_format(formats, cap, |f| { let v = format_vcodec(f); v.starts_with("vp9") || v.starts_with("vp09") });
+        return combined_size(video_vp9, audio_opus(), duration);
+    }
+    let audio_m4a = best_audio_format(formats, |f| format_ext(f) == "m4a");
+    let audio_any = best_audio_format(formats, |_| true);
+    let video_mp4 = best_video_format(formats, cap, |f| format_ext(f) == "mp4");
+    if let Some(size) = combined_size(video_mp4, audio_m4a.or(audio_any), duration) { return Some(size); }
+    let muxed_mp4 = best_muxed_format(formats, cap, |f| format_ext(f) == "mp4");
+    if let Some(size) = muxed_mp4.and_then(|m| format_size_bytes(m, duration)) { return Some(size); }
+    let video_any = best_video_format(formats, cap, |_| true);
+    if let Some(size) = combined_size(video_any, audio_any, duration) { return Some(size); }
+    best_muxed_format(formats, cap, |_| true).and_then(|m| format_size_bytes(m, duration))
 }
 fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
@@ -556,10 +648,20 @@ async fn get_video_info(app: tauri::AppHandle, url: String) -> Result<VideoInfo,
             }
         }
         formats.sort_by_key(|f| f.height.unwrap_or(0)); formats.dedup_by(|a,b| a.height == b.height && a.ext == b.ext);
-        Ok(VideoInfo { title: v.get("title").and_then(|x| x.as_str()).unwrap_or("Без названия").to_string(), duration: v.get("duration").and_then(|x| x.as_f64()), thumbnail: v.get("thumbnail").and_then(|x| x.as_str()).map(str::to_string), formats })
+        let duration = v.get("duration").and_then(|x| x.as_f64());
+        let mut sizes: HashMap<String, HashMap<String, Option<u64>>> = HashMap::new();
+        if let Some(arr) = v.get("formats").and_then(|x| x.as_array()) {
+            let qualities = [("best", None), ("2160p", Some(2160)), ("1440p", Some(1440)), ("1080p", Some(1080)), ("720p", Some(720)), ("480p", Some(480)), ("360p", Some(360))];
+            for container in ["mp4", "webm"] {
+                let mut qmap = HashMap::new();
+                for (q, limit) in qualities { qmap.insert(q.to_string(), estimate_size(arr, container, limit, duration)); }
+                sizes.insert(container.to_string(), qmap);
+            }
+        }
+        Ok(VideoInfo { title: v.get("title").and_then(|x| x.as_str()).unwrap_or("Без названия").to_string(), duration, thumbnail: v.get("thumbnail").and_then(|x| x.as_str()).map(str::to_string), formats, sizes })
     }).await.map_err(|e| e.to_string())?
 }
-#[derive(serde::Deserialize)] struct DownloadOptions { url: String, mode: String, quality: String, folder: String, start: Option<String>, end: Option<String>, exact: bool, subs: bool, thumb: bool, metadata: bool, sponsor: bool, playlist: bool }
+#[derive(serde::Deserialize)] struct DownloadOptions { url: String, mode: String, quality: String, container: String, folder: String, start: Option<String>, end: Option<String>, exact: bool, subs: bool, thumb: bool, metadata: bool, sponsor: bool, playlist: bool }
 #[tauri::command]
 async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, options: DownloadOptions) -> Result<String, String> {
     if options.url.trim().is_empty() { return Err("Сначала вставь ссылку".into()); }
@@ -571,7 +673,11 @@ async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, optio
     let mut cmd = hidden_command(&exe); cmd.arg("--newline").arg("--no-warnings").arg("--ffmpeg-location").arg(ffmpeg).arg("-o").arg(out_dir.join("%(title)s.%(ext)s"));
     if options.playlist { cmd.arg("--yes-playlist"); } else { cmd.arg("--no-playlist"); }
     if options.mode == "audio" { cmd.args(["-x", "--audio-format", &options.quality, "--audio-quality", "0"]); }
-    else { let format = match options.quality.as_str() { "2160p" => "bestvideo[height<=2160]+bestaudio/best[height<=2160]", "1440p" => "bestvideo[height<=1440]+bestaudio/best[height<=1440]", "1080p" => "bestvideo[height<=1080]+bestaudio/best[height<=1080]", "720p" => "bestvideo[height<=720]+bestaudio/best[height<=720]", "480p" => "bestvideo[height<=480]+bestaudio/best[height<=480]", "360p" => "bestvideo[height<=360]+bestaudio/best[height<=360]", _ => "bestvideo+bestaudio/best" }; cmd.args(["-f", format]); }
+    else {
+        let format = video_format(&options.quality, &options.container);
+        let merge = if options.container == "webm" { "webm" } else { "mp4" };
+        cmd.args(["-f", &format, "--merge-output-format", merge]);
+    }
     if options.subs { cmd.args(["--write-subs", "--write-auto-subs", "--sub-langs", "all,-live_chat"]); }
     if options.thumb { cmd.arg("--embed-thumbnail"); }
     if options.metadata { cmd.arg("--embed-metadata"); }

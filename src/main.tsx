@@ -17,6 +17,7 @@ type Info = {
   duration: number | null;
   thumbnail: string | null;
   formats: { format_id: string; ext: string; height: number | null; resolution: string | null; note: string | null }[];
+  sizes?: Record<string, Record<string, number | null>>;
 };
 type Log = { id: string; line: string };
 type Job = { id: string; url: string; name: string; status: string; logs: string[] };
@@ -38,10 +39,23 @@ const fmtSize = (bytes: number) => {
   return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1).replace('.', ',')} МБ`;
 };
 
+const trimZeros = (s: string) => s.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '').replace('.', ',');
+const fmtEstimate = (bytes?: number | null) => {
+  if (!bytes || bytes <= 0) return '';
+  const mb = bytes / (1024 * 1024);
+  const roundedMb = mb >= 100 ? Math.round(mb) : Math.round(mb * 10) / 10;
+  if (roundedMb >= 1024) {
+    const gb = mb / 1024;
+    return `${gb >= 100 ? Math.round(gb) : trimZeros(gb.toFixed(gb >= 10 ? 1 : 2))} ГБ`;
+  }
+  return `${mb >= 100 ? Math.round(mb) : trimZeros(mb.toFixed(1))} МБ`;
+};
+
 function App() {
   const [url, setUrl] = useState('');
   const [mode, setMode] = useState<'video' | 'audio'>('video');
   const [quality, setQuality] = useState('best');
+  const [container, setContainer] = useState<'mp4' | 'webm'>('mp4');
   const [folder, setFolder] = useState(() => {
     try { return localStorage.getItem(DOWNLOAD_FOLDER_KEY) ?? ''; } catch { return ''; }
   });
@@ -184,7 +198,7 @@ function App() {
     if (!folder) { setError('Выбери папку сохранения'); return; }
     try {
       const id = await invoke<string>('start_download', {
-        options: { url, mode, quality, folder, start: trim ? start : null, end: trim ? end : null, exact, subs: extras.subs, thumb: extras.thumb, metadata: extras.metadata, sponsor: extras.sponsor, playlist: extras.playlist },
+        options: { url, mode, quality, container, folder, start: trim ? start : null, end: trim ? end : null, exact, subs: extras.subs, thumb: extras.thumb, metadata: extras.metadata, sponsor: extras.sponsor, playlist: extras.playlist },
       });
       setJobs((old) => [{ id, url, name: info?.title ?? url, status: 'Загружается', logs: [] }, ...old]);
       setPage('queue');
@@ -373,6 +387,24 @@ function App() {
               ))}
             </div>
 
+            {mode === 'video' && (
+              <>
+                <div className="sectionhead trimhead"><b><Video size={16} /> Формат видео</b><span>Размер — оценка для выбранного качества</span></div>
+                <div className="formats">
+                  {(['mp4', 'webm'] as const).map((c) => {
+                    const size = fmtEstimate(info?.sizes?.[c]?.[quality]);
+                    return (
+                      <button key={c} className={container === c ? 'chosen' : ''} onClick={() => setContainer(c)}>
+                        {c === 'mp4' ? 'MP4' : 'WebM'}
+                        {size && <small>≈ {size}</small>}
+                        {container === c && <Check size={14} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
             <div className="sectionhead trimhead">
               <b><Scissors size={16} /> Обрезка фрагмента</b>
               <label className="check"><input type="checkbox" checked={trim} onChange={(e) => setTrim(e.target.checked)} /> Включить</label>
@@ -518,7 +550,7 @@ function App() {
         </section>
       )}
 
-      <footer>ClipperClitor {appVersion || '0.2.6'} · Неофициальный графический интерфейс для yt-dlp</footer>
+      <footer>ClipperClitor {appVersion || '0.2.7'} · Неофициальный графический интерфейс для yt-dlp</footer>
     </div>
   );
 }
