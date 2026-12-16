@@ -30,5 +30,4 @@
 ## Важно
 
 - Это MVP, а не готовый релиз.
-- При первом запуске нужен интернет: скачиваются `yt-dlp.exe` и `ffmpeg.exe` в `%APPDATA%\app.clipper.desktop\tools`.
 - Мне похуй
