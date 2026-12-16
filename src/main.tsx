@@ -335,7 +335,6 @@ function App() {
           <main className="panel">
             <div className="paneltitle">
               <div><h2>Новая загрузка</h2><p>Вставь ссылку - остальное выбери кнопками. И соси писюн</p></div>
-              <span className="tag">Windows 11</span>
             </div>
             <label className="label">Ссылка на видео или плейлист</label>
             <div className="urlrow">
@@ -519,7 +518,7 @@ function App() {
         </section>
       )}
 
-      <footer>ClipperClitor {appVersion || '0.2.5'} · Неофициальный графический интерфейс для yt-dlp</footer>
+      <footer>ClipperClitor {appVersion || '0.2.6'} · Неофициальный графический интерфейс для yt-dlp</footer>
     </div>
   );
 }
