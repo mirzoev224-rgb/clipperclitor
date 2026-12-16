@@ -24,6 +24,8 @@ type ComponentVersions = { ytdlp: string; ffmpeg: string };
 type ComponentProgress = { component: string; stage: string; downloaded: number; total: number };
 type UpdateInfo = { version: string; body?: string | null; date?: string | null };
 
+const DOWNLOAD_FOLDER_KEY = 'clipperclitor.download-folder';
+
 const fmt = (s: number | null) => {
   if (s == null) return '—';
   const n = Math.floor(s);
@@ -40,7 +42,9 @@ function App() {
   const [url, setUrl] = useState('');
   const [mode, setMode] = useState<'video' | 'audio'>('video');
   const [quality, setQuality] = useState('best');
-  const [folder, setFolder] = useState('');
+  const [folder, setFolder] = useState(() => {
+    try { return localStorage.getItem(DOWNLOAD_FOLDER_KEY) ?? ''; } catch { return ''; }
+  });
   const [info, setInfo] = useState<Info | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -49,7 +53,7 @@ function App() {
   const [start, setStart] = useState('00:00:00');
   const [end, setEnd] = useState('');
   const [exact, setExact] = useState(true);
-  const [extras, setExtras] = useState({ subs: false, thumb: false, metadata: true, sponsor: false });
+  const [extras, setExtras] = useState({ subs: false, thumb: false, metadata: true, sponsor: false, playlist: false });
   const [jobs, setJobs] = useState<Job[]>([]);
   const [tools, setTools] = useState('Проверка компонентов…');
   const [componentProgress, setComponentProgress] = useState<Record<string, ComponentProgress>>({});
@@ -72,6 +76,13 @@ function App() {
   const [updatingFf, setUpdatingFf] = useState(false);
 
   useEffect(() => {
+    try {
+      if (folder.trim()) localStorage.setItem(DOWNLOAD_FOLDER_KEY, folder);
+      else localStorage.removeItem(DOWNLOAD_FOLDER_KEY);
+    } catch {}
+  }, [folder]);
+
+  useEffect(() => {
     invoke<string>('ensure_tools')
       .then((msg) => { setTools(msg); setComponentProgress({}); })
       .catch((e) => { setTools('Ошибка компонентов: ' + e); setComponentProgress({}); });
@@ -85,8 +96,9 @@ function App() {
     listen<Log>('download-output', (e) => {
       setJobs((old) => old.map((j) => (j.id === e.payload.id ? { ...j, logs: [...j.logs.slice(-80), e.payload.line] } : j)));
     }).then((f) => (unlisten = f));
-    listen<{ id: string; success: boolean }>('download-finished', (e) => {
-      setJobs((old) => old.map((j) => (j.id === e.payload.id ? { ...j, status: e.payload.success ? 'Готово' : 'Завершено с ошибкой' } : j)));
+    listen<{ id: string; success: boolean; cancelled?: boolean }>('download-finished', (e) => {
+      const status = e.payload.cancelled ? 'Отменено' : e.payload.success ? 'Готово' : 'Завершено с ошибкой';
+      setJobs((old) => old.map((j) => (j.id === e.payload.id ? { ...j, status } : j)));
     }).then((f) => (unlistenDone = f));
     listen<ComponentProgress>('component-progress', (e) => {
       const progress = e.payload;
@@ -172,7 +184,7 @@ function App() {
     if (!folder) { setError('Выбери папку сохранения'); return; }
     try {
       const id = await invoke<string>('start_download', {
-        options: { url, mode, quality, folder, start: trim ? start : null, end: trim ? end : null, exact, subs: extras.subs, thumb: extras.thumb, metadata: extras.metadata, sponsor: extras.sponsor },
+        options: { url, mode, quality, folder, start: trim ? start : null, end: trim ? end : null, exact, subs: extras.subs, thumb: extras.thumb, metadata: extras.metadata, sponsor: extras.sponsor, playlist: extras.playlist },
       });
       setJobs((old) => [{ id, url, name: info?.title ?? url, status: 'Загружается', logs: [] }, ...old]);
       setPage('queue');
@@ -182,10 +194,12 @@ function App() {
   }
 
   async function cancel(id: string) {
+    setJobs((old) => old.map((j) => (j.id === id ? { ...j, status: 'Отменяется…' } : j)));
     try {
       await invoke('cancel_download', { id });
     } catch (e) {
       setError(String(e));
+      setJobs((old) => old.map((j) => (j.id === id ? { ...j, status: 'Загружается' } : j)));
     }
   }
 
@@ -375,11 +389,11 @@ function App() {
             <details className="extras">
               <summary>Дополнительные параметры <ChevronDown size={16} /></summary>
               <div className="extraGrid">
-                {([['subs', 'Субтитры'], ['thumb', 'Встроить обложку'], ['metadata', 'Метаданные'], ['sponsor', 'SponsorBlock']] as const).map(([k, t]) => (
+                {([['subs', 'Субтитры'], ['thumb', 'Встроить обложку'], ['metadata', 'Метаданные'], ['sponsor', 'SponsorBlock'], ['playlist', 'Скачать весь плейлист']] as const).map(([k, t]) => (
                   <label className="check" key={k}><input type="checkbox" checked={extras[k]} onChange={(e) => setExtras((o) => ({ ...o, [k]: e.target.checked }))} />{t}</label>
                 ))}
               </div>
-              <small>Дополнительные опции будут постепенно подключаться к движку.</small>
+              <small>{extras.playlist ? 'Будет скачан весь плейлист из ссылки.' : 'По умолчанию скачивается только видео, даже если ссылка содержит список.'}</small>
             </details>
 
             {error && <div className="error">{error}</div>}
@@ -393,7 +407,7 @@ function App() {
                 <input value={folder} onChange={(e) => setFolder(e.target.value)} placeholder="Выбери папку…" />
                 <button className="soft" onClick={chooseFolder}><Folder size={16} /> Обзор</button>
               </div>
-              <div className="hint">Файлы сохраняются локально на компьютере.</div>
+              <div className="hint">Путь запоминается. Файлы сохраняются локально на компьютере.</div>
               <button className="blue download" onClick={download}><Download size={18} /> Скачать</button>
               <div className="footnote">yt-dlp и FFmpeg устанавливаются автоматически при первом запуске.</div>
             </section>
@@ -505,7 +519,7 @@ function App() {
         </section>
       )}
 
-      <footer>ClipperClitor {appVersion || '0.2.4'} · Неофициальный графический интерфейс для yt-dlp</footer>
+      <footer>ClipperClitor {appVersion || '0.2.5'} · Неофициальный графический интерфейс для yt-dlp</footer>
     </div>
   );
 }

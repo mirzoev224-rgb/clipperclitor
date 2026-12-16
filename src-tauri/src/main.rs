@@ -38,6 +38,19 @@ fn hidden_command(program: &Path) -> Command {
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
+}
 #[derive(Clone, Serialize)]
 struct ComponentProgress { component: String, stage: String, downloaded: u64, total: u64 }
 fn emit_component(app: &tauri::AppHandle, component: &str, stage: &str, downloaded: u64, total: u64) {
@@ -546,7 +559,7 @@ async fn get_video_info(app: tauri::AppHandle, url: String) -> Result<VideoInfo,
         Ok(VideoInfo { title: v.get("title").and_then(|x| x.as_str()).unwrap_or("Без названия").to_string(), duration: v.get("duration").and_then(|x| x.as_f64()), thumbnail: v.get("thumbnail").and_then(|x| x.as_str()).map(str::to_string), formats })
     }).await.map_err(|e| e.to_string())?
 }
-#[derive(serde::Deserialize)] struct DownloadOptions { url: String, mode: String, quality: String, folder: String, start: Option<String>, end: Option<String>, exact: bool, subs: bool, thumb: bool, metadata: bool, sponsor: bool }
+#[derive(serde::Deserialize)] struct DownloadOptions { url: String, mode: String, quality: String, folder: String, start: Option<String>, end: Option<String>, exact: bool, subs: bool, thumb: bool, metadata: bool, sponsor: bool, playlist: bool }
 #[tauri::command]
 async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, options: DownloadOptions) -> Result<String, String> {
     if options.url.trim().is_empty() { return Err("Сначала вставь ссылку".into()); }
@@ -556,6 +569,7 @@ async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, optio
     let out_dir = PathBuf::from(&options.folder); fs::create_dir_all(&out_dir).map_err(|e| format!("Не удалось создать папку: {e}"))?;
     let id = format!("job-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
     let mut cmd = hidden_command(&exe); cmd.arg("--newline").arg("--no-warnings").arg("--ffmpeg-location").arg(ffmpeg).arg("-o").arg(out_dir.join("%(title)s.%(ext)s"));
+    if options.playlist { cmd.arg("--yes-playlist"); } else { cmd.arg("--no-playlist"); }
     if options.mode == "audio" { cmd.args(["-x", "--audio-format", &options.quality, "--audio-quality", "0"]); }
     else { let format = match options.quality.as_str() { "2160p" => "bestvideo[height<=2160]+bestaudio/best[height<=2160]", "1440p" => "bestvideo[height<=1440]+bestaudio/best[height<=1440]", "1080p" => "bestvideo[height<=1080]+bestaudio/best[height<=1080]", "720p" => "bestvideo[height<=720]+bestaudio/best[height<=720]", "480p" => "bestvideo[height<=480]+bestaudio/best[height<=480]", "360p" => "bestvideo[height<=360]+bestaudio/best[height<=360]", _ => "bestvideo+bestaudio/best" }; cmd.args(["-f", format]); }
     if options.subs { cmd.args(["--write-subs", "--write-auto-subs", "--sub-langs", "all,-live_chat"]); }
@@ -573,9 +587,21 @@ async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, optio
         let read_pipe = |pipe: Option<std::process::ChildStdout>, event: &'static str, app: tauri::AppHandle, job: String| { if let Some(pipe)=pipe { thread::spawn(move || { for line in BufReader::new(pipe).lines().flatten() { let _=app.emit(event, serde_json::json!({"id":job,"line":line})); } }); } };
         read_pipe(stdout, "download-output", app_handle.clone(), job_id.clone());
         if let Some(pipe)=stderr { let a=app_handle.clone(); let j=job_id.clone(); thread::spawn(move || { for line in BufReader::new(pipe).lines().flatten() { let _=a.emit("download-output", serde_json::json!({"id":j,"line":line})); } }); }
-        let status = loop { if cancel.load(Ordering::Relaxed) { if let Ok(mut c)=child_for_wait.lock() { let _=c.kill(); } }
-            let result = child_for_wait.lock().ok().and_then(|mut c| c.try_wait().ok().flatten()); if let Some(s)=result { break Some(s); } thread::sleep(Duration::from_millis(250)); };
-        let success=status.map(|s|s.success()).unwrap_or(false); let _=app_handle.emit("download-finished",serde_json::json!({"id":job_id,"success":success}));
+        let mut cancel_sent = false;
+        let status = loop {
+            if cancel.load(Ordering::Relaxed) && !cancel_sent {
+                let pid = child_for_wait.lock().ok().map(|c| c.id());
+                if let Some(pid) = pid { kill_process_tree(pid); }
+                if let Ok(mut c) = child_for_wait.lock() { let _ = c.kill(); }
+                cancel_sent = true;
+            }
+            let result = child_for_wait.lock().ok().and_then(|mut c| c.try_wait().ok().flatten());
+            if let Some(s) = result { break Some(s); }
+            thread::sleep(Duration::from_millis(250));
+        };
+        let cancelled = cancel.load(Ordering::Relaxed);
+        let success = !cancelled && status.map(|s| s.success()).unwrap_or(false);
+        let _=app_handle.emit("download-finished",serde_json::json!({"id":job_id,"success":success,"cancelled":cancelled}));
     });
     Ok(id)
 }
