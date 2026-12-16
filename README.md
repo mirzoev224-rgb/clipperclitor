@@ -1,6 +1,6 @@
 # ClipperClitor - скачивай залупу с ютуба
 
-Графическая оболочка для yt-dlp под Windows: React + Tauri 2 + Rust.
+Графическая оболочка для yt-dlp https://github.com/yt-dlp/yt-dlp под Windows: React + Tauri 2 + Rust.
 
 ## Что реализовано
 
