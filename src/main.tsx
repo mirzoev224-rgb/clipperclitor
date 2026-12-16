@@ -8,7 +8,7 @@ import { check, type Update } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 import {
   AudioLines, Check, ChevronDown, Clipboard, Download, Folder, Gauge, Link2, ListVideo,
-  LoaderCircle, Music2, Play, RefreshCw, Scissors, Settings, Sparkles, Subtitles, Video, X,
+  LoaderCircle, Music2, Play, RefreshCw, Scissors, Settings, Sparkles, Subtitles, Trash2, Video, X,
 } from 'lucide-react';
 import './style.css';
 
@@ -215,6 +215,12 @@ function App() {
       setError(String(e));
       setJobs((old) => old.map((j) => (j.id === id ? { ...j, status: 'Загружается' } : j)));
     }
+  }
+
+  function clearQueue() {
+    const active = jobs.filter((j) => j.status === 'Загружается' || j.status === 'Отменяется…').map((j) => j.id);
+    setJobs([]);
+    for (const id of active) void invoke('cancel_download', { id }).catch(() => {});
   }
 
   async function checkUpdates(silent = false) {
@@ -456,7 +462,10 @@ function App() {
         <section className="panel pagepanel">
           <div className="paneltitle">
             <div><h2>Очередь загрузок</h2><p>Активные и завершённые задачи.</p></div>
-            <button className="soft" onClick={() => setPage('download')}>＋ Новая загрузка</button>
+            <div className="queueactions">
+              <button className="soft" onClick={() => setPage('download')}>＋ Новая загрузка</button>
+              <button className="soft danger" onClick={clearQueue}><Trash2 size={14} /> Очистить</button>
+            </div>
           </div>
           {jobs.length === 0 ? <div className="empty">Очередь пока пуста.</div> : jobs.map((j) => (
             <div className="job" key={j.id}>
@@ -544,7 +553,7 @@ function App() {
         </section>
       )}
 
-      <footer>ClipperClitor {appVersion || '0.2.9'} · Неофициальный графический интерфейс для yt-dlp</footer>
+      <footer>ClipperClitor {appVersion || '0.2.10'} · Неофициальный графический интерфейс для yt-dlp</footer>
     </div>
   );
 }
