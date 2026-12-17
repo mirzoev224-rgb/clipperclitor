@@ -1,6 +1,6 @@
 [package]
 name = "clipper"
-version = "0.2.12"
+version = "0.2.13"
 description = "ClipperClitor — a friendly desktop interface for yt-dlp"
 authors = ["ClipperClitor"]
 edition = "2021"

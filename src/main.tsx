@@ -571,7 +571,7 @@ function App() {
                   <label className="check" key={k}><input type="checkbox" checked={extras[k]} onChange={(e) => setExtras((o) => ({ ...o, [k]: e.target.checked }))} />{label}</label>
                 ))}
               </div>
-              <small>{extras.playlist ? tr('Будет скачан весь плейлист из ссылки.', 'Буде завантажено весь плейлист із посилання.') : tr('По умолчанию скачивается только видео, даже если ссылка содержит список.', 'За замовчуванням завантажується лише відео, навіть якщо посилання містить список.')}</small>
+              {extras.playlist && <small>{tr('Будет скачан весь плейлист из ссылки.', 'Буде завантажено весь плейлист із посилання.')}</small>}
             </details>
 
             {error && <div className="error">{localizePhrases(error, ua)}</div>}
@@ -696,7 +696,7 @@ function App() {
 
       <audio ref={rusikMusicRef} src={rusikMusic} preload="auto" />
       <audio ref={ukraineMusicRef} src={ukraineMusic} preload="auto" />
-      <footer>{egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {appVersion || '0.2.12'} · {tr('Неофициальный графический интерфейс для yt-dlp', 'Неофіційний графічний інтерфейс для yt-dlp')}</footer>
+      <footer>{egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {appVersion || '0.2.13'} · {tr('Неофициальный графический интерфейс для yt-dlp', 'Неофіційний графічний інтерфейс для yt-dlp')}</footer>
     </div>
     </>
   );
