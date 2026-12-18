@@ -286,8 +286,8 @@ export function SettingsPage(props: SettingsPageProps) {
             onChange={props.onAutoAnalyzeChange}
             title={tr('Автоанализ ссылки', 'Автоаналіз посилання')}
             description={tr(
-              'Анализировать ссылку через 400 мс после ввода или по Enter.',
-              'Аналізувати посилання через 400 мс після введення або по Enter.',
+              'Анализировать ссылку через 400 мс после ввода.',
+              'Аналізувати посилання через 400 мс після введення.',
             )}
           />
           <SwitchRow
