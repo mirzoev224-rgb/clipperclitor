@@ -1,0 +1,144 @@
+/* Local Inter Variable subsets (offline, no Google Fonts). */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('../assets/fonts/inter-cyrillic-ext-wght-normal.woff2') format('woff2');
+  unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('../assets/fonts/inter-cyrillic-wght-normal.woff2') format('woff2');
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('../assets/fonts/inter-latin-ext-wght-normal.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('../assets/fonts/inter-latin-wght-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  color-scheme: dark;
+
+  /* Core palette */
+  --bg: #0e121a;
+  --surface-1: #161c26;
+  --surface-2: #1b2330;
+  --surface-inset: #101620;
+  --border: #2a3545;
+  --border-strong: #3a4a62;
+  --text: #edf2fa;
+  --text-muted: #a3b0c3;
+  --text-faint: #8190a5;
+  --accent: #80adfa;
+  --accent-hover: #a4c6ff;
+  --accent-ink: #111b2b;
+  --accent-soft: #263b59;
+  --success: #75d7a3;
+  --warning: #ffcf6e;
+  --danger: #ff8f9b;
+  --danger-bg: #3a2028;
+
+  /* Supporting palette (all colors live in :root) */
+  --transparent: transparent;
+  --surface-hover: #202a3a;
+  --surface-active: #243247;
+  --backdrop-glow: #263957;
+  --overlay: rgb(6 9 14 / 0.68);
+  --overlay-strong: rgb(10 15 23 / 0.88);
+  --scrollbar-thumb: #3a4a62;
+  --scrollbar-thumb-hover: #4d6180;
+  --selection-bg: #263b59;
+  --selection-text: #edf2fa;
+  --code-bg: #0c121b;
+  --log-text: #a9b6c8;
+  --skeleton-base: #1f2938;
+  --skeleton-shine: #2c3a50;
+  --switch-thumb: #edf2fa;
+  --switch-thumb-off: #a3b0c3;
+
+  /* Status tones */
+  --success-soft: #17382d;
+  --success-border: #2e6b54;
+  --warning-soft: #3a311d;
+  --warning-border: #7a6330;
+  --danger-border: #7d3d49;
+  --muted-soft: #222c3b;
+  --accent-border: #80adfa;
+  --progress-accent: linear-gradient(90deg, #5c83d8, #a4c6ff);
+  --progress-success: linear-gradient(90deg, #3e9d73, #75d7a3);
+  --progress-warning: linear-gradient(90deg, #c4923b, #ffcf6e);
+  --progress-danger: linear-gradient(90deg, #c95f6d, #ff8f9b);
+
+  /* Logo mark */
+  --logo-grad-1: #b8d3ff;
+  --logo-grad-2: #86b0fa;
+  --logo-grad-3: #5c83d8;
+  --logo-ink: #111b2b;
+
+  /* Easter eggs (flag uses white outline only) */
+  --flag-blue: #0057b7;
+  --flag-yellow: #ffd700;
+  --outline-white: #ffffff;
+  --outline-black: #000000;
+  --flag-footer-ink: #173b6d;
+  --flag-ring: 0 0 0 2px #ffffff;
+
+  /* Typography */
+  --font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'Cascadia Mono', Consolas, 'Courier New', monospace;
+  --fs-12: 12px;
+  --fs-13: 13px;
+  --fs-14: 14px;
+  --fs-16: 16px;
+  --fs-20: 20px;
+  --fs-24: 24px;
+  --lh-text: 1.5;
+  --lh-heading: 1.25;
+
+  /* Spacing scale 4 / 8 / 12 / 16 / 24 / 32 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  /* Radii */
+  --radius-control: 8px;
+  --radius-card: 12px;
+  --radius-pill: 999px;
+
+  /* Controls */
+  --control-sm: 32px;
+  --control-md: 40px;
+  --control-lg: 48px;
+  --control-cta: 44px;
+
+  /* Single popup/modal shadow */
+  --shadow-popup: 0 8px 24px rgb(0 0 0 / 0.25);
+
+  /* Motion */
+  --motion-fast: 150ms;
+  --motion-ease: ease-out;
+
+  /* Layout */
+  --column-width: 760px;
+  --shell-width: 1180px;
+  --header-height: 44px;
+}

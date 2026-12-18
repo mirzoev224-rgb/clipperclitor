@@ -6,110 +6,118 @@ import { getVersion } from '@tauri-apps/api/app';
 import { open } from '@tauri-apps/plugin-dialog';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
+import { SolarProvider } from '@solar-icons/react';
 import {
-  AudioLines, Check, ChevronDown, Clipboard, Download, Folder, Gauge, Link2, ListVideo,
-  LoaderCircle, Music2, Play, RefreshCw, Scissors, Settings, Sparkles, Subtitles, Trash2, Video, X,
-} from 'lucide-react';
+  CheckCircleIcon,
+  DangerCircleIcon,
+  DownloadMinimalisticIcon,
+  ListCheckIcon,
+  LoaderIcon,
+  SettingsIcon,
+} from '@solar-icons/react/linear';
 import rusikVideo from './assets/rusik.mp4';
 import rusikMusic from './assets/rusik.mp3';
 import ukraineMusic from './assets/ukraine.mp3';
-import './style.css';
-
-type Info = {
-  title: string;
-  duration: number | null;
-  thumbnail: string | null;
-  formats: { format_id: string; ext: string; height: number | null; resolution: string | null; note: string | null }[];
-  sizes?: Record<string, Record<string, number | null>>;
-};
-type Log = { id: string; line: string };
-type JobStatus = 'downloading' | 'cancelling' | 'done' | 'cancelled' | 'error';
-type Job = { id: string; url: string; name: string; status: JobStatus; logs: string[] };
-type Egg = 'none' | 'rusik' | 'ruslan';
-type ComponentVersions = { ytdlp: string; ffmpeg: string };
-type ComponentProgress = { component: string; stage: string; downloaded: number; total: number };
-type UpdateInfo = { version: string; body?: string | null; date?: string | null };
+import './styles/tokens.css';
+import './styles/base.css';
+import './styles/components.css';
+import './styles/pages.css';
+import type {
+  AnalysisState,
+  ComponentProgress,
+  ComponentVersions,
+  DownloadMode,
+  DownloadRequest,
+  Egg,
+  Extras,
+  Info,
+  Job,
+  JobStatus,
+  Log,
+  UpdateInfo,
+  VideoContainer,
+} from './types';
+import { fmt, fmtEstimate, fmtSize, isValidUrl, parseClock } from './lib/format';
+import { localizePhrases } from './lib/phrases';
+import { emptyProgress, parseOutputLine, parseProgressLine } from './lib/progress';
+import { DownloadPage } from './pages/DownloadPage';
+import { QueuePage } from './pages/QueuePage';
+import { SettingsPage } from './pages/SettingsPage';
+import { ConfirmDialog } from './ui/ConfirmDialog';
+import { IconButton } from './ui/Button';
+import { Logo } from './ui/Logo';
+import { ProgressBar } from './ui/ProgressBar';
+import { SegmentedControl } from './ui/SegmentedControl';
+import { Tooltip } from './ui/Tooltip';
 
 const DOWNLOAD_FOLDER_KEY = 'clipperclitor.download-folder';
+const AUTO_ANALYZE_KEY = 'clipperclitor.auto-analyze';
+const OPEN_FOLDER_KEY = 'clipperclitor.open-folder-after-download';
 
-const fmt = (s: number | null) => {
-  if (s == null) return '—';
-  const n = Math.floor(s);
-  return `${String(Math.floor(n / 3600)).padStart(2, '0')}:${String(Math.floor((n % 3600) / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
-};
-
-const fmtSize = (bytes: number) => {
-  if (!bytes) return '0 МБ';
-  const mb = bytes / (1024 * 1024);
-  return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1).replace('.', ',')} МБ`;
-};
-
-const trimZeros = (s: string) => s.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '').replace('.', ',');
-const fmtEstimate = (bytes?: number | null) => {
-  if (!bytes || bytes <= 0) return '';
-  const mb = bytes / (1024 * 1024);
-  const roundedMb = mb >= 100 ? Math.round(mb) : Math.round(mb * 10) / 10;
-  if (roundedMb >= 1024) {
-    const gb = mb / 1024;
-    return `${gb >= 100 ? Math.round(gb) : trimZeros(gb.toFixed(gb >= 10 ? 1 : 2))} ГБ`;
+const readStoredBool = (key: string, fallback: boolean): boolean => {
+  try {
+    const value = localStorage.getItem(key);
+    return value == null ? fallback : value === 'true';
+  } catch {
+    return fallback;
   }
-  return `${mb >= 100 ? Math.round(mb) : trimZeros(mb.toFixed(1))} МБ`;
 };
 
-const UA_PHRASES: [string, string][] = [
-  ['Не удалось прочитать буфер обмена. Вставь ссылку сочетанием Ctrl+V.', 'Не вдалося прочитати буфер обміну. Встав посилання сполученням Ctrl+V.'],
-  ['Сначала вставь ссылку', 'Спочатку встав посилання'],
-  ['Выбери папку сохранения', 'Вибери папку збереження'],
-  ['Проверка компонентов…', 'Перевірка компонентів…'],
-  ['yt-dlp и FFmpeg готовы', 'yt-dlp і FFmpeg готові'],
-  ['Ошибка компонентов: ', 'Помилка компонентів: '],
-  ['Проверка…', 'Перевірка…'],
-  ['Проверка обновлений…', 'Перевірка оновлень…'],
-  ['Установлена последняя версия.', 'Встановлено останню версію.'],
-  ['Доступна новая версия ', 'Доступна нова версія '],
-  ['Не удалось проверить обновления. Проверь интернет и адрес GitHub-репозитория (endpoint) в настройках сборки.', 'Не вдалося перевірити оновлення. Перевір інтернет і адресу GitHub-репозиторію (endpoint) у налаштуваннях збірки.'],
-  ['Скачивание обновления…', 'Завантаження оновлення…'],
-  ['Загрузка завершена. Установка…', 'Завантаження завершено. Встановлення…'],
-  ['Обновление установлено. Перезапуск…', 'Оновлення встановлено. Перезапуск…'],
-  ['Ошибка обновления: ', 'Помилка оновлення: '],
-  ['Не удалось получить версии компонентов: ', 'Не вдалося отримати версії компонентів: '],
-  ['Проверка и обновление yt-dlp…', 'Перевірка та оновлення yt-dlp…'],
-  ['Ошибка обновления yt-dlp: ', 'Помилка оновлення yt-dlp: '],
-  ['Скачивание и установка FFmpeg (~40 МБ)…', 'Завантаження та встановлення FFmpeg (~40 МБ)…'],
-  ['FFmpeg обновлён: ', 'FFmpeg оновлено: '],
-  ['Ошибка обновления FFmpeg: ', 'Помилка оновлення FFmpeg: '],
-  ['Ожидание другой копии ClipperClitor…', 'Очікування іншої копії ClipperClitor…'],
-  ['Установка ', 'Встановлення '],
-  ['Проверка ', 'Перевірка '],
-];
-
-const localizePhrases = (text: string, ua: boolean) => {
-  if (!ua || !text) return text;
-  let out = text;
-  for (const [ru, uk] of UA_PHRASES) out = out.split(ru).join(uk);
-  return out;
-};
+const isActiveJob = (job: Job): boolean => job.status === 'downloading' || job.status === 'cancelling';
 
 function App() {
   const [url, setUrl] = useState('');
-  const [mode, setMode] = useState<'video' | 'audio'>('video');
+  const [urlError, setUrlError] = useState('');
+  const [mode, setMode] = useState<DownloadMode>('video');
   const [quality, setQuality] = useState('best');
-  const [container, setContainer] = useState<'mp4' | 'webm'>('mp4');
+  const [container, setContainer] = useState<VideoContainer>('mp4');
   const [folder, setFolder] = useState(() => {
-    try { return localStorage.getItem(DOWNLOAD_FOLDER_KEY) ?? ''; } catch { return ''; }
+    try {
+      return localStorage.getItem(DOWNLOAD_FOLDER_KEY) ?? '';
+    } catch {
+      return '';
+    }
   });
   const [info, setInfo] = useState<Info | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [analysisState, setAnalysisState] = useState<AnalysisState>('idle');
+  const [analysisError, setAnalysisError] = useState('');
+  const [submitError, setSubmitError] = useState('');
+  const [startingDownload, setStartingDownload] = useState(false);
   const [page, setPage] = useState<'download' | 'queue' | 'settings'>('download');
-  const [trim, setTrim] = useState(false);
-  const [start, setStart] = useState('00:00:00');
-  const [end, setEnd] = useState('');
+  const [clipOn, setClipOn] = useState(false);
+  const [clipStart, setClipStart] = useState(0);
+  const [clipEnd, setClipEnd] = useState(0);
+  const [startInput, setStartInput] = useState('00:00:00');
+  const [endInput, setEndInput] = useState('');
   const [exact, setExact] = useState(true);
-  const [extras, setExtras] = useState({ subs: false, thumb: false, metadata: true, sponsor: false, playlist: false });
+  const [extrasOpen, setExtrasOpen] = useState(false);
+  const [extras, setExtras] = useState<Extras>({ subs: false, thumb: false, metadata: true, sponsor: false, playlist: false });
+  const [autoAnalyze, setAutoAnalyze] = useState(() => readStoredBool(AUTO_ANALYZE_KEY, true));
+  const [openFolderAfter, setOpenFolderAfter] = useState(() => readStoredBool(OPEN_FOLDER_KEY, false));
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [queueActionError, setQueueActionError] = useState('');
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+
+  // Components / tools
   const [tools, setTools] = useState('Проверка компонентов…');
   const [componentProgress, setComponentProgress] = useState<Record<string, ComponentProgress>>({});
+  const [ytVersion, setYtVersion] = useState('');
+  const [ffVersion, setFfVersion] = useState('');
+  const [ytStatus, setYtStatus] = useState('');
+  const [ffStatus, setFfStatus] = useState('');
+  const [updatingYt, setUpdatingYt] = useState(false);
+  const [updatingFf, setUpdatingFf] = useState(false);
+
+  // App updates
+  const [appVersion, setAppVersion] = useState('');
+  const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateStatus, setUpdateStatus] = useState('');
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<{ downloaded: number; total: number } | null>(null);
+
+  // Easter eggs
   const [egg, setEgg] = useState<Egg>('none');
   const eggRef = useRef<Egg>('none');
   const rusikPlayedRef = useRef(false);
@@ -119,43 +127,63 @@ function App() {
   const ua = egg === 'ruslan';
   const tr = (ru: string, uk: string) => (ua ? uk : ru);
 
-  // Обновления приложения
-  const [appVersion, setAppVersion] = useState('');
-  const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
-  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
-  const [updateStatus, setUpdateStatus] = useState('');
-  const [updateChecking, setUpdateChecking] = useState(false);
-  const [updateInstalling, setUpdateInstalling] = useState(false);
-  const [updateProgress, setUpdateProgress] = useState<{ downloaded: number; total: number } | null>(null);
+  // Refs for async work and global shortcuts
+  const urlInputRef = useRef<HTMLInputElement>(null);
+  const extrasToggleRef = useRef<HTMLButtonElement>(null);
+  const lastMainRef = useRef<'download' | 'queue'>('download');
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const analyzeRunRef = useRef(0);
+  const analyzeTimerRef = useRef<number | undefined>(undefined);
+  const analyzedUrlRef = useRef('');
+  const jobFoldersRef = useRef<Map<string, string>>(new Map());
+  const openFolderAfterRef = useRef(openFolderAfter);
+  openFolderAfterRef.current = openFolderAfter;
+  const downloadActionRef = useRef<() => void>(() => {});
 
-  // Компоненты yt-dlp / FFmpeg
-  const [ytVersion, setYtVersion] = useState('');
-  const [ffVersion, setFfVersion] = useState('');
-  const [ytStatus, setYtStatus] = useState('');
-  const [ffStatus, setFfStatus] = useState('');
-  const [updatingYt, setUpdatingYt] = useState(false);
-  const [updatingFf, setUpdatingFf] = useState(false);
-
+  // Persist folder + behavior settings
   useEffect(() => {
     try {
       if (folder.trim()) localStorage.setItem(DOWNLOAD_FOLDER_KEY, folder);
       else localStorage.removeItem(DOWNLOAD_FOLDER_KEY);
-    } catch {}
+    } catch {
+      /* localStorage may be unavailable */
+    }
   }, [folder]);
 
-  // Пасхалки: «rusik» / «русик» и «ruslan» / «руслан» — регистр букв и раскладка не важны
+  useEffect(() => {
+    try {
+      localStorage.setItem(AUTO_ANALYZE_KEY, String(autoAnalyze));
+    } catch {
+      /* ignore */
+    }
+  }, [autoAnalyze]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(OPEN_FOLDER_KEY, String(openFolderAfter));
+    } catch {
+      /* ignore */
+    }
+  }, [openFolderAfter]);
+
+  // Easter eggs: «rusik» / «русик» and «ruslan» / «руслан» — case and keyboard layout independent
   useEffect(() => {
     let typed = '';
     const cyrToLatin: Record<string, string> = {
-      'р': 'r', 'у': 'u', 'с': 's', 'и': 'i', 'к': 'k',
-      'л': 'l', 'а': 'a', 'н': 'n',
+      р: 'r', у: 'u', с: 's', и: 'i', к: 'k',
+      л: 'l', а: 'a', н: 'n',
     };
     const normalizeKey = (key: string) => {
       const lower = key.toLowerCase();
       return cyrToLatin[lower] ?? (/^[a-z]$/.test(lower) ? lower : '');
     };
     const pause = (audio: HTMLAudioElement | null) => {
-      try { audio?.pause(); } catch {}
+      try {
+        audio?.pause();
+      } catch {
+        /* ignore */
+      }
     };
     const activate = (next: Egg) => {
       if (eggRef.current === next) return;
@@ -168,7 +196,11 @@ function App() {
         rusikPlayedRef.current = true;
         const audio = rusikMusicRef.current;
         if (audio) {
-          try { audio.currentTime = 0; } catch {}
+          try {
+            audio.currentTime = 0;
+          } catch {
+            /* ignore */
+          }
           void audio.play().catch(() => {});
         }
       }
@@ -176,15 +208,19 @@ function App() {
         ruslanPlayedRef.current = true;
         const audio = ukraineMusicRef.current;
         if (audio) {
-          try { audio.currentTime = 0; } catch {}
+          try {
+            audio.currentTime = 0;
+          } catch {
+            /* ignore */
+          }
           void audio.play().catch(() => {});
         }
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
-      if (e.key.length !== 1) return;
-      const char = normalizeKey(e.key);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (event.key.length !== 1) return;
+      const char = normalizeKey(event.key);
       if (!char) {
         typed = '';
         return;
@@ -212,153 +248,606 @@ function App() {
     };
   }, [ua]);
 
+  // Initial component check + app version
   useEffect(() => {
     invoke<string>('ensure_tools')
-      .then((msg) => { setTools(msg); setComponentProgress({}); })
-      .catch((e) => { setTools('Ошибка компонентов: ' + e); setComponentProgress({}); });
+      .then((message) => {
+        setTools(message);
+        setComponentProgress({});
+      })
+      .catch((error) => {
+        setTools('Ошибка компонентов: ' + error);
+        setComponentProgress({});
+      });
     getVersion().then(setAppVersion).catch(() => setAppVersion(''));
   }, []);
 
+  // Download events: logs, parsed progress, output path, finish status
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    let unlistenOutput: (() => void) | undefined;
     let unlistenDone: (() => void) | undefined;
     let unlistenComponents: (() => void) | undefined;
-    listen<Log>('download-output', (e) => {
-      setJobs((old) => old.map((j) => (j.id === e.payload.id ? { ...j, logs: [...j.logs.slice(-80), e.payload.line] } : j)));
-    }).then((f) => (unlisten = f));
-    listen<{ id: string; success: boolean; cancelled?: boolean }>('download-finished', (e) => {
-      const status: JobStatus = e.payload.cancelled ? 'cancelled' : e.payload.success ? 'done' : 'error';
-      setJobs((old) => old.map((j) => (j.id === e.payload.id ? { ...j, status } : j)));
-    }).then((f) => (unlistenDone = f));
-    listen<ComponentProgress>('component-progress', (e) => {
-      const progress = e.payload;
+
+    listen<Log>('download-output', (event) => {
+      const { id, line } = event.payload;
+      const progress = parseProgressLine(line);
+      const output = parseOutputLine(line);
+      setJobs((old) =>
+        old.map((job) => {
+          if (job.id !== id) return job;
+          const next: Job = { ...job, logs: [...job.logs.slice(-79), line] };
+          if (progress) next.progress = { ...next.progress, ...progress };
+          if (output) {
+            next.filePath = output.path;
+            next.filePathFinal = output.final;
+          }
+          return next;
+        }),
+      );
+    }).then((fn) => {
+      unlistenOutput = fn;
+    });
+
+    listen<{ id: string; success: boolean; cancelled?: boolean }>('download-finished', (event) => {
+      const status: JobStatus = event.payload.cancelled ? 'cancelled' : event.payload.success ? 'done' : 'error';
+      setJobs((old) =>
+        old.map((job) =>
+          job.id === event.payload.id
+            ? {
+                ...job,
+                status,
+                finishedAt: Date.now(),
+                logsOpen: status === 'error' ? true : job.logsOpen,
+              }
+            : job,
+        ),
+      );
+      if (status === 'done' && openFolderAfterRef.current) {
+        const jobFolder = jobFoldersRef.current.get(event.payload.id);
+        if (jobFolder) {
+          void invoke('open_path', { path: jobFolder }).catch((error) => setQueueActionError(String(error)));
+        }
+      }
+    }).then((fn) => {
+      unlistenDone = fn;
+    });
+
+    listen<ComponentProgress>('component-progress', (event) => {
+      const progress = event.payload;
       setComponentProgress((old) => {
         const next = { ...old };
         if (progress.stage === 'done') delete next[progress.component];
         else next[progress.component] = progress;
         return next;
       });
-    }).then((f) => (unlistenComponents = f));
-    return () => { unlisten?.(); unlistenDone?.(); unlistenComponents?.(); };
+    }).then((fn) => {
+      unlistenComponents = fn;
+    });
+
+    return () => {
+      unlistenOutput?.();
+      unlistenDone?.();
+      unlistenComponents?.();
+    };
   }, []);
 
-  // Тихая автопроверка обновлений при запуске
+  // Silent update check at startup
   useEffect(() => {
-    const timer = window.setTimeout(() => { void checkUpdates(true); }, 3000);
+    const timer = window.setTimeout(() => {
+      void checkUpdates(true);
+    }, 3000);
     return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Component versions are loaded when Settings opens
   useEffect(() => {
     if (page === 'settings') void loadComponentVersions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page]);
 
-  const duration = useMemo(() => fmt(info?.duration ?? null), [info]);
-  const updatePercent = updateProgress && updateProgress.total > 0
-    ? Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))
-    : 0;
+  // Auto-analysis with 400ms debounce (can be disabled in Settings)
+  useEffect(() => {
+    const trimmed = url.trim();
+    window.clearTimeout(analyzeTimerRef.current);
+    analyzeTimerRef.current = undefined;
+
+    if (!trimmed || !isValidUrl(trimmed)) {
+      analyzeRunRef.current += 1;
+      if (analyzedUrlRef.current) setClipOn(false);
+      analyzedUrlRef.current = '';
+      setInfo(null);
+      setAnalysisError('');
+      setAnalysisState('idle');
+      return undefined;
+    }
+
+    if (analyzedUrlRef.current === trimmed) return undefined;
+
+    if (!autoAnalyze) {
+      analyzeRunRef.current += 1;
+      analyzedUrlRef.current = '';
+      setInfo(null);
+      setAnalysisError('');
+      setAnalysisState('idle');
+      setClipOn(false);
+      return undefined;
+    }
+
+    analyzeRunRef.current += 1;
+    analyzedUrlRef.current = '';
+    setInfo(null);
+    setAnalysisError('');
+    setAnalysisState('pending');
+    setClipOn(false);
+    analyzeTimerRef.current = window.setTimeout(() => {
+      analyzeTimerRef.current = undefined;
+      void runAnalyze(trimmed);
+    }, 400);
+
+    return () => {
+      window.clearTimeout(analyzeTimerRef.current);
+      analyzeTimerRef.current = undefined;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url, autoAnalyze]);
+
+  // Escape closes the extras accordion (ConfirmDialog handles its own Escape in capture phase)
+  useEffect(() => {
+    if (!extrasOpen) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setExtrasOpen(false);
+      extrasToggleRef.current?.focus();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [extrasOpen]);
+
+  // Ctrl+Enter downloads from the download screen
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        if (pageRef.current !== 'download') return;
+        event.preventDefault();
+        downloadActionRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // ---------- Derived info / clip validation ----------
+  const clipMax = useMemo(() => (info?.duration && info.duration > 0 ? Math.floor(info.duration) : 0), [info]);
+  const clipAvailable = analysisState === 'success' && info !== null && clipMax > 0;
+  const startParsed = useMemo(() => parseClock(startInput), [startInput]);
+  const endParsed = useMemo(() => parseClock(endInput), [endInput]);
+
+  let clipError: string | null = null;
+  let clipStartInvalid = false;
+  let clipEndInvalid = false;
+  if (clipOn && clipAvailable) {
+    if (startParsed == null) {
+      clipError = tr('Начало: формат ЧЧ:ММ:СС, например 00:00:10.', 'Початок: формат ГГ:ХХ:СС, наприклад 00:00:10.');
+      clipStartInvalid = true;
+    } else if (endParsed == null) {
+      clipError = tr('Конец: формат ЧЧ:ММ:СС, например 00:01:30.', 'Кінець: формат ГГ:ХХ:СС, наприклад 00:01:30.');
+      clipEndInvalid = true;
+    } else if (startParsed >= endParsed) {
+      clipError = tr('Начало должно быть меньше конца.', 'Початок має бути меншим за кінець.');
+      clipStartInvalid = true;
+      clipEndInvalid = true;
+    } else if (endParsed > clipMax) {
+      clipError = `${tr('Конец не может быть больше длительности видео', 'Кінець не може бути більшим за тривалість відео')} (${fmt(clipMax)}).`;
+      clipEndInvalid = true;
+    }
+  }
+  const clipValid = !clipOn || (clipAvailable && clipError === null);
+  const clipLength =
+    clipOn && clipAvailable && startParsed != null && endParsed != null && startParsed < endParsed && endParsed <= clipMax
+      ? endParsed - startParsed
+      : null;
+
+  const analyzing = analysisState === 'pending' || analysisState === 'loading';
+  const folderMissing = folder.trim().length === 0;
+  const validUrl = isValidUrl(url);
+
+  let blockReason = '';
+  if (!url.trim()) blockReason = tr('Сначала вставь ссылку', 'Спочатку встав посилання');
+  else if (!validUrl) blockReason = tr('Это не похоже на ссылку. Проверь адрес.', 'Це не схоже на посилання. Перевір адресу.');
+  else if (analyzing) blockReason = tr('Анализируем ссылку…', 'Аналізуємо посилання…');
+  else if (clipOn && !clipValid) blockReason = tr('Проверь начало и конец фрагмента', 'Перевір початок і кінець фрагмента');
+  else if (startingDownload) blockReason = tr('Запускаем загрузку…', 'Запускаємо завантаження…');
+  else if (folderMissing) blockReason = tr('Выбери папку сохранения', 'Вибери папку збереження');
+
+  const canDownload = blockReason === '' && validUrl && !folderMissing && !analyzing && !startingDownload && clipValid;
+
+  const ctaMeta = useMemo(() => {
+    if (!info || analysisState !== 'success' || !validUrl) return '';
+    let sizeText = '';
+    const base = mode === 'video' ? info.sizes?.[container]?.[quality] : info.audio_sizes?.[quality];
+    if (base && base > 0) {
+      let bytes = base;
+      if (clipOn && clipLength != null && info.duration && info.duration > 0) {
+        bytes = Math.max(1, Math.round(base * (clipLength / info.duration)));
+      }
+      const estimate = fmtEstimate(bytes);
+      if (estimate) sizeText = `≈ ${estimate}`;
+    }
+    const durationSeconds =
+      clipOn && clipLength != null
+        ? clipLength
+        : info.duration != null && info.duration > 0
+          ? Math.floor(info.duration)
+          : null;
+    const durationText = durationSeconds != null ? fmt(durationSeconds) : '';
+    return [sizeText, durationText].filter(Boolean).join(' · ');
+  }, [info, analysisState, validUrl, mode, container, quality, clipOn, clipLength]);
+
+  // Component status text (full string for tooltip and settings)
   const componentsLabel = useMemo(() => {
     const active = Object.entries(componentProgress);
     if (!active.length) return localizePhrases(tools, ua);
-    const names: Record<string, string> = { ytdlp: 'yt-dlp', ffmpeg: 'FFmpeg' };
-    return active.map(([key, progress]) => {
-      const name = names[key] ?? key;
-      if (key === 'tools' && progress.stage === 'wait') return tr('Ожидание другой копии ClipperClitor…', 'Очікування іншої копії ClipperClitor…');
-      if (progress.stage === 'download') {
-        if (progress.total > 0) {
-          const percent = Math.min(100, Math.floor((progress.downloaded / progress.total) * 100));
-          return `${name}: ${percent}% (${fmtSize(progress.downloaded)} ${tr('из', 'з')} ${fmtSize(progress.total)})`;
+    const names: Record<string, string> = { ytdlp: 'yt-dlp', ffmpeg: 'FFmpeg', tools: 'ClipperClitor' };
+    return active
+      .map(([key, progress]) => {
+        const name = names[key] ?? key;
+        if (key === 'tools' && progress.stage === 'wait') {
+          return tr('Ожидание другой копии ClipperClitor…', 'Очікування іншої копії ClipperClitor…');
         }
-        return `${name}: ${fmtSize(progress.downloaded)}`;
-      }
-      if (progress.stage === 'unpack') return `${tr('Установка', 'Встановлення')} ${name}…`;
-      if (progress.stage === 'check') return `${tr('Проверка', 'Перевірка')} ${name}…`;
-      return `${name}…`;
-    }).join(' · ');
+        if (progress.stage === 'download') {
+          if (progress.total > 0) {
+            const percent = Math.min(100, Math.floor((progress.downloaded / progress.total) * 100));
+            return `${name}: ${percent}% (${fmtSize(progress.downloaded)} ${tr('из', 'з')} ${fmtSize(progress.total)})`;
+          }
+          return `${name}: ${fmtSize(progress.downloaded)}`;
+        }
+        if (progress.stage === 'unpack') return `${tr('Установка', 'Встановлення')} ${name}…`;
+        if (progress.stage === 'check') return `${tr('Проверка', 'Перевірка')} ${name}…`;
+        return `${name}…`;
+      })
+      .join(' · ');
   }, [componentProgress, tools, ua]);
 
-  async function analyze() {
-    setError('');
-    setInfo(null);
-    setBusy(true);
-    try {
-      const data = await invoke<Info>('get_video_info', { url });
-      setInfo(data);
-      setEnd(fmt(data.duration));
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
+  const activeProgressEntries = Object.entries(componentProgress);
+  const toolsError = tools.startsWith('Ошибка компонентов');
+  const toolsReady = tools.startsWith('yt-dlp и FFmpeg готовы');
+  const chipLoading = activeProgressEntries.length > 0 || tools.startsWith('Проверка');
+  const chipState = chipLoading ? 'loading' : toolsError ? 'error' : toolsReady ? 'ready' : 'neutral';
+
+  let chipLabel = toolsCheckingLabel(tools, chipLoading, ua, tr);
+  let chipBarValue: number | null = null;
+  let chipPercent: number | null = null;
+  if (activeProgressEntries.length > 0) {
+    const names: Record<string, string> = { ytdlp: 'yt-dlp', ffmpeg: 'FFmpeg', tools: 'ClipperClitor' };
+    const [key, progress] = activeProgressEntries[0];
+    const name = names[key] ?? key;
+    if (key === 'tools' && progress.stage === 'wait') {
+      chipLabel = tr('Ожидание другой копии…', 'Очікування іншої копії…');
+    } else if (progress.stage === 'download') {
+      chipLabel = name;
+      if (progress.total > 0) {
+        chipPercent = Math.min(100, Math.floor((progress.downloaded / progress.total) * 100));
+        chipBarValue = chipPercent;
+      }
+    } else if (progress.stage === 'unpack') {
+      chipLabel = `${name}: ${tr('установка', 'встановлення')}…`;
+    } else if (progress.stage === 'check') {
+      chipLabel = `${name}: ${tr('проверка', 'перевірка')}…`;
+    } else {
+      chipLabel = `${name}…`;
     }
   }
 
-  async function paste() {
+  const activeJobsCount = jobs.filter(isActiveJob).length;
+  const finishedJobsCount = jobs.length - activeJobsCount;
+
+  // ---------- Actions ----------
+  async function runAnalyze(target: string) {
+    const trimmed = target.trim();
+    window.clearTimeout(analyzeTimerRef.current);
+    analyzeTimerRef.current = undefined;
+    const runId = ++analyzeRunRef.current;
+    setAnalysisState('loading');
+    setAnalysisError('');
+    setInfo(null);
+    setClipOn(false);
+    setSubmitError('');
     try {
-      setUrl(await navigator.clipboard.readText());
+      const data = await invoke<Info>('get_video_info', { url: trimmed });
+      if (runId !== analyzeRunRef.current) return;
+      analyzedUrlRef.current = trimmed;
+      setInfo(data);
+      const max = data.duration && data.duration > 0 ? Math.floor(data.duration) : 0;
+      setClipStart(0);
+      setClipEnd(max);
+      setStartInput('00:00:00');
+      setEndInput(max > 0 ? fmt(max) : '');
+      setAnalysisState('success');
+    } catch (error) {
+      if (runId !== analyzeRunRef.current) return;
+      analyzedUrlRef.current = '';
+      setAnalysisError(String(error));
+      setAnalysisState('error');
+    }
+  }
+
+  function manualAnalyze() {
+    const target = url.trim();
+    if (!target) {
+      setUrlError('Сначала вставь ссылку');
+      urlInputRef.current?.focus();
+      return;
+    }
+    if (!isValidUrl(target)) {
+      setUrlError(tr('Это не похоже на ссылку. Проверь адрес', 'Це не схоже на посилання. Перевір адресу'));
+      urlInputRef.current?.focus();
+      return;
+    }
+    setUrlError('');
+    void runAnalyze(target);
+  }
+
+  function handleUrlChange(value: string) {
+    setUrl(value);
+    setUrlError('');
+    setSubmitError('');
+  }
+
+  function handleUrlKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      manualAnalyze();
+    }
+  }
+
+  async function pasteFromClipboard() {
+    try {
+      const text = await navigator.clipboard.readText();
+      handleUrlChange(text.trim());
+      setUrlError('');
     } catch {
-      setError('Не удалось прочитать буфер обмена. Вставь ссылку сочетанием Ctrl+V.');
+      setUrlError('Не удалось прочитать буфер обмена. Вставь ссылку сочетанием Ctrl+V.');
     }
   }
 
   async function chooseFolder() {
+    setSubmitError('');
     try {
-      const p = await open({ directory: true, multiple: false });
-      if (typeof p === 'string') setFolder(p);
-    } catch (e) {
-      setError(String(e));
+      const selected = await open({ directory: true, multiple: false });
+      if (typeof selected === 'string') setFolder(selected);
+    } catch (error) {
+      setSubmitError(String(error));
     }
+  }
+
+  function handleModeChange(nextMode: DownloadMode) {
+    setMode(nextMode);
+    setQuality(nextMode === 'video' ? 'best' : 'mp3');
+  }
+
+  function handleClipToggle(checked: boolean) {
+    if (!clipAvailable) return;
+    setClipOn(checked);
+  }
+
+  function handleSliderChange(nextStart: number, nextEnd: number) {
+    setClipStart(nextStart);
+    setClipEnd(nextEnd);
+    setStartInput(fmt(nextStart));
+    setEndInput(fmt(nextEnd));
+  }
+
+  function handleStartInput(value: string) {
+    setStartInput(value);
+    const parsed = parseClock(value);
+    if (parsed != null && parsed < clipEnd && parsed <= clipMax) setClipStart(parsed);
+  }
+
+  function handleEndInput(value: string) {
+    setEndInput(value);
+    const parsed = parseClock(value);
+    if (parsed != null && parsed > clipStart && parsed <= clipMax) setClipEnd(parsed);
+  }
+
+  function handleStartBlur() {
+    const parsed = parseClock(startInput);
+    if (parsed != null) setStartInput(fmt(parsed));
+  }
+
+  function handleEndBlur() {
+    const parsed = parseClock(endInput);
+    if (parsed != null) setEndInput(fmt(parsed));
   }
 
   async function download() {
-    setError('');
-    if (!url.trim()) { setError('Сначала вставь ссылку'); return; }
-    if (!folder) { setError('Выбери папку сохранения'); return; }
+    setSubmitError('');
+    if (!url.trim()) {
+      setUrlError('Сначала вставь ссылку');
+      urlInputRef.current?.focus();
+      return;
+    }
+    if (!validUrl) {
+      setUrlError(tr('Это не похоже на ссылку. Проверь адрес', 'Це не схоже на посилання. Перевір адресу'));
+      urlInputRef.current?.focus();
+      return;
+    }
+    if (!canDownload) return;
+    const folderValue = folder.trim();
+    const request: DownloadRequest = {
+      url: url.trim(),
+      mode,
+      quality,
+      container,
+      folder: folderValue,
+      start: clipOn ? fmt(startParsed ?? 0) : null,
+      end: clipOn ? fmt(endParsed ?? 0) : null,
+      exact,
+      subs: extras.subs,
+      thumb: extras.thumb,
+      metadata: extras.metadata,
+      sponsor: extras.sponsor,
+      playlist: extras.playlist,
+    };
+    setStartingDownload(true);
     try {
       const id = await invoke<string>('start_download', {
-        options: { url, mode, quality, container, folder, start: trim ? start : null, end: trim ? end : null, exact, subs: extras.subs, thumb: extras.thumb, metadata: extras.metadata, sponsor: extras.sponsor, playlist: extras.playlist },
+        options: {
+          url: request.url,
+          mode: request.mode,
+          quality: request.quality,
+          container: request.container,
+          folder: request.folder,
+          start: request.start,
+          end: request.end,
+          exact: request.exact,
+          subs: request.subs,
+          thumb: request.thumb,
+          metadata: request.metadata,
+          sponsor: request.sponsor,
+          playlist: request.playlist,
+        },
       });
-      setJobs((old) => [{ id, url, name: info?.title ?? url, status: 'downloading', logs: [] }, ...old]);
+      const job: Job = {
+        id,
+        url: request.url,
+        name: info?.title ?? request.url,
+        thumbnail: info?.thumbnail ?? null,
+        mode: request.mode,
+        status: 'downloading',
+        logs: [],
+        logsOpen: false,
+        request,
+        progress: emptyProgress(),
+        filePath: null,
+        filePathFinal: false,
+        createdAt: Date.now(),
+      };
+      jobFoldersRef.current.set(id, request.folder);
+      setJobs((old) => [job, ...old]);
+      setQueueActionError('');
       setPage('queue');
-    } catch (e) {
-      setError(String(e));
+    } catch (error) {
+      setSubmitError(String(error));
+    } finally {
+      setStartingDownload(false);
     }
   }
+  downloadActionRef.current = () => {
+    void download();
+  };
 
-  async function cancel(id: string) {
-    setJobs((old) => old.map((j) => (j.id === id ? { ...j, status: 'cancelling' } : j)));
+  async function cancelJob(id: string) {
+    setQueueActionError('');
+    setJobs((old) => old.map((job) => (job.id === id ? { ...job, status: 'cancelling' } : job)));
     try {
       await invoke('cancel_download', { id });
-    } catch (e) {
-      setError(String(e));
-      setJobs((old) => old.map((j) => (j.id === id ? { ...j, status: 'downloading' } : j)));
+    } catch (error) {
+      setQueueActionError(String(error));
+      setJobs((old) =>
+        old.map((job) => (job.id === id && job.status === 'cancelling' ? { ...job, status: 'downloading' } : job)),
+      );
     }
   }
 
-  function clearQueue() {
-    const active = jobs.filter((j) => j.status === 'downloading' || j.status === 'cancelling').map((j) => j.id);
-    setJobs([]);
-    for (const id of active) void invoke('cancel_download', { id }).catch(() => {});
+  async function retryJob(job: Job) {
+    setQueueActionError('');
+    const request: DownloadRequest = { ...job.request };
+    try {
+      const id = await invoke<string>('start_download', {
+        options: {
+          url: request.url,
+          mode: request.mode,
+          quality: request.quality,
+          container: request.container,
+          folder: request.folder,
+          start: request.start,
+          end: request.end,
+          exact: request.exact,
+          subs: request.subs,
+          thumb: request.thumb,
+          metadata: request.metadata,
+          sponsor: request.sponsor,
+          playlist: request.playlist,
+        },
+      });
+      jobFoldersRef.current.set(id, request.folder);
+      const next: Job = {
+        id,
+        url: request.url,
+        name: job.name,
+        thumbnail: job.thumbnail,
+        mode: request.mode,
+        status: 'downloading',
+        logs: [],
+        logsOpen: false,
+        request,
+        progress: emptyProgress(),
+        filePath: null,
+        filePathFinal: false,
+        createdAt: Date.now(),
+      };
+      setJobs((old) => [next, ...old]);
+    } catch (error) {
+      setQueueActionError(String(error));
+    }
   }
 
+  function openJobFolder(job: Job) {
+    setQueueActionError('');
+    const hasFinalFile = job.status === 'done' && Boolean(job.filePath);
+    const command = hasFinalFile ? 'reveal_path' : 'open_path';
+    const path = hasFinalFile ? (job.filePath as string) : job.request.folder;
+    void invoke(command, { path }).catch((error) => setQueueActionError(String(error)));
+  }
+
+  function openJobFile(job: Job) {
+    if (!job.filePath) return;
+    setQueueActionError('');
+    void invoke('open_path', { path: job.filePath }).catch((error) => setQueueActionError(String(error)));
+  }
+
+  function toggleJobLogs(id: string) {
+    setJobs((old) => old.map((job) => (job.id === id ? { ...job, logsOpen: !job.logsOpen } : job)));
+  }
+
+  function removeFinishedJobs() {
+    setJobs((old) => old.filter(isActiveJob));
+    setClearConfirmOpen(false);
+  }
+
+  function handleClearClick() {
+    if (finishedJobsCount === 0) return;
+    if (activeJobsCount > 0) {
+      setClearConfirmOpen(true);
+      return;
+    }
+    removeFinishedJobs();
+  }
+
+  // ---------- Updates & components ----------
   async function checkUpdates(silent = false) {
     setUpdateChecking(true);
     if (!silent) setUpdateStatus('Проверка обновлений…');
     try {
-      const u = await check({ timeout: 20000 });
-      if (u) {
-        setPendingUpdate(u);
-        setUpdateInfo({ version: u.version, body: u.body, date: u.date });
-        setUpdateStatus(`Доступна новая версия ${u.version}.`);
+      const found = await check({ timeout: 20000 });
+      if (found) {
+        setPendingUpdate(found);
+        setUpdateInfo({ version: found.version, body: found.body, date: found.date });
+        setUpdateStatus(`Доступна новая версия ${found.version}.`);
       } else {
         setPendingUpdate(null);
         setUpdateInfo(null);
         setUpdateStatus('Установлена последняя версия.');
       }
-    } catch (e) {
-      console.error('Ошибка проверки обновлений:', e);
+    } catch (error) {
+      console.error('Ошибка проверки обновлений:', error);
       if (!silent) {
         setPendingUpdate(null);
         setUpdateInfo(null);
-        setUpdateStatus('Не удалось проверить обновления. Проверь интернет и адрес GitHub-репозитория (endpoint) в настройках сборки.');
+        setUpdateStatus(
+          'Не удалось проверить обновления. Проверь интернет и адрес GitHub-репозитория (endpoint) в настройках сборки.',
+        );
       }
     } finally {
       setUpdateChecking(false);
@@ -386,20 +875,20 @@ function App() {
       });
       setUpdateStatus('Обновление установлено. Перезапуск…');
       await relaunch();
-    } catch (e) {
-      setUpdateStatus('Ошибка обновления: ' + String(e));
+    } catch (error) {
+      setUpdateStatus('Ошибка обновления: ' + String(error));
       setUpdateInstalling(false);
     }
   }
 
   async function loadComponentVersions() {
     try {
-      const v = await invoke<ComponentVersions>('get_component_versions');
-      setYtVersion(v.ytdlp);
-      setFfVersion(v.ffmpeg);
+      const versions = await invoke<ComponentVersions>('get_component_versions');
+      setYtVersion(versions.ytdlp);
+      setFfVersion(versions.ffmpeg);
       setTools('yt-dlp и FFmpeg готовы');
-    } catch (e) {
-      setYtStatus('Не удалось получить версии компонентов: ' + String(e));
+    } catch (error) {
+      setYtStatus('Не удалось получить версии компонентов: ' + String(error));
     } finally {
       setComponentProgress({});
     }
@@ -409,14 +898,14 @@ function App() {
     setUpdatingYt(true);
     setYtStatus('Проверка и обновление yt-dlp…');
     try {
-      const msg = await invoke<string>('update_ytdlp');
-      setYtStatus(msg);
-      const v = await invoke<ComponentVersions>('get_component_versions');
-      setYtVersion(v.ytdlp);
-      setFfVersion(v.ffmpeg);
+      const message = await invoke<string>('update_ytdlp');
+      setYtStatus(message);
+      const versions = await invoke<ComponentVersions>('get_component_versions');
+      setYtVersion(versions.ytdlp);
+      setFfVersion(versions.ffmpeg);
       setTools('yt-dlp и FFmpeg готовы');
-    } catch (e) {
-      setYtStatus('Ошибка обновления yt-dlp: ' + String(e));
+    } catch (error) {
+      setYtStatus('Ошибка обновления yt-dlp: ' + String(error));
     } finally {
       setUpdatingYt(false);
       setComponentProgress({});
@@ -429,277 +918,320 @@ function App() {
     try {
       const version = await invoke<string>('update_ffmpeg');
       setFfStatus('FFmpeg обновлён: ' + version);
-      const v = await invoke<ComponentVersions>('get_component_versions');
-      setYtVersion(v.ytdlp);
-      setFfVersion(v.ffmpeg);
+      const versions = await invoke<ComponentVersions>('get_component_versions');
+      setYtVersion(versions.ytdlp);
+      setFfVersion(versions.ffmpeg);
       setTools('yt-dlp и FFmpeg готовы');
-    } catch (e) {
-      setFfStatus('Ошибка обновления FFmpeg: ' + String(e));
+    } catch (error) {
+      setFfStatus('Ошибка обновления FFmpeg: ' + String(error));
     } finally {
       setUpdatingFf(false);
       setComponentProgress({});
     }
   }
 
-  const qOptions = mode === 'video'
-    ? [['best', tr('Лучшее', 'Найкраще')], ['2160p', '2160p'], ['1440p', '1440p'], ['1080p', '1080p'], ['720p', '720p'], ['480p', '480p'], ['360p', '360p']]
-    : [['mp3', 'MP3'], ['m4a', 'M4A'], ['wav', 'WAV'], ['flac', 'FLAC']];
+  function recheckComponents() {
+    setTools('Проверка…');
+    setComponentProgress({});
+    invoke<string>('ensure_tools')
+      .then((message) => {
+        setTools(message);
+        setComponentProgress({});
+      })
+      .catch((error) => {
+        setTools('Ошибка компонентов: ' + error);
+        setComponentProgress({});
+      });
+  }
 
-  const jobStatusLabel = (status: JobStatus) => ({
-    downloading: tr('Загружается', 'Завантажується'),
-    cancelling: tr('Отменяется…', 'Скасовується…'),
-    done: tr('Готово', 'Готово'),
-    cancelled: tr('Отменено', 'Скасовано'),
-    error: tr('Завершено с ошибкой', 'Завершено з помилкою'),
-  })[status];
+  function handleNavChange(next: 'download' | 'queue') {
+    lastMainRef.current = next;
+    setPage(next);
+  }
+
+  function openSettings() {
+    if (page !== 'settings') {
+      if (page === 'queue') lastMainRef.current = 'queue';
+      else if (page === 'download') lastMainRef.current = 'download';
+      setPage('settings');
+    } else {
+      setPage(lastMainRef.current);
+    }
+  }
+
+  function goToNewDownload() {
+    lastMainRef.current = 'download';
+    setPage('download');
+    window.setTimeout(() => urlInputRef.current?.focus(), 0);
+  }
 
   return (
     <>
-    {ua && <div className="ukraine-bg" aria-hidden="true" />}
-    <div className="shell">
-      <header>
-        <div className="brand">
-          {egg === 'rusik' ? (
-            <video className="logo easter-video" src={rusikVideo} autoPlay muted loop playsInline aria-label="бустер 1 сентября" />
-          ) : egg === 'ruslan' ? (
-            <div className="logo easter-flag" aria-label="Прапор України" />
-          ) : (
-            <div className="logo">CC</div>
-          )}
-          <div>
-            <b>{egg === 'ruslan' ? 'КліперКлітор' : egg === 'rusik' ? 'бустер 1 сентября' : 'ClipperClitor'}</b>
-            <small>{egg === 'ruslan' ? 'Завантажувач на базі yt-dlp. Слава Україні!' : 'Загрузчик на базе yt-dlp'}</small>
-          </div>
-        </div>
-        <div className="topright">
-          <span className="status" title={componentsLabel}><i /> {componentsLabel}</span>
-          <button className="iconbtn" onClick={() => setPage('settings')}><Settings size={17} /> {tr('Настройки', 'Налаштування')}</button>
-        </div>
-      </header>
-
-      <nav>
-        <button className={page === 'download' ? 'active' : ''} onClick={() => setPage('download')}><Download size={16} /> {tr('Загрузка', 'Завантаження')}</button>
-        <button className={page === 'queue' ? 'active' : ''} onClick={() => setPage('queue')}><ListVideo size={16} /> {tr('Очередь', 'Черга')} <em>{jobs.length}</em></button>
-        <button className={page === 'settings' ? 'active' : ''} onClick={() => setPage('settings')}>
-          <Settings size={16} /> {tr('Все настройки', 'Усі налаштування')} {updateInfo && <i className="navdot" title={tr('Доступно обновление', 'Доступне оновлення')} />}
-        </button>
-      </nav>
-
-      {page === 'download' && (
-        <div className="grid">
-          <main className="panel">
-            <div className="paneltitle">
-              <div><h2>{tr('Новая загрузка', 'Нове завантаження')}</h2><p>{tr('Вставь ссылку - остальное выбери кнопками. И соси писюн', 'Встав посилання - решту вибери кнопками. І соси пісюн')}</p></div>
-            </div>
-            <label className="label">{tr('Ссылка на видео или плейлист', 'Посилання на відео або плейлист')}</label>
-            <div className="urlrow">
-              <Link2 size={18} />
-              <input value={url} onChange={(e) => setUrl(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && analyze()} placeholder="https://…" />
-              <button className="soft" onClick={paste}><Clipboard size={16} /> {tr('Вставить', 'Вставити')}</button>
-              <button className="blue" onClick={analyze} disabled={busy}>
-                {busy ? <LoaderCircle className="spin" size={16} /> : <Sparkles size={16} />} {tr('Анализ', 'Аналіз')}
-              </button>
-            </div>
-
-            {info ? (
-              <div className="preview">
-                {info.thumbnail ? <img src={info.thumbnail} /> : <div className="thumb"><Video /></div>}
-                <div className="previewtext">
-                  <b>{info.title}</b>
-                  <small>{tr('Длительность', 'Тривалість')}: {duration} · {info.formats.length} {tr('доступных вариантов видео', 'доступних варіантів відео')}</small>
-                  <small className="good"><Check size={13} /> {tr('Информация получена через yt-dlp', 'Інформацію отримано через yt-dlp')}</small>
-                </div>
-              </div>
+      {ua && <div className="ukraine-bg" aria-hidden="true" />}
+      <div className="shell">
+        <header className="topbar">
+          <div className="brand">
+            {egg === 'rusik' ? (
+              <video className="logo easter-video" src={rusikVideo} autoPlay muted loop playsInline aria-label="бустер 1 сентября" />
+            ) : egg === 'ruslan' ? (
+              <div className="logo easter-flag" role="img" aria-label="Прапор України" />
             ) : (
-              <div className="placeholder">
-                <div className="playcircle"><Play size={19} /></div>
-                <div><b>{tr('Предпросмотр видео', 'Попередній перегляд відео')}</b><small>{tr('Вставь ссылку и нажми «Анализ» — здесь появятся название, обложка и длительность.', 'Встав посилання й натисни «Аналіз» — тут з’являться назва, обкладинка й тривалість.')}</small></div>
-              </div>
+              <Logo className="logo" />
             )}
-
-            <div className="switch">
-              <button className={mode === 'video' ? 'selected' : ''} onClick={() => { setMode('video'); setQuality('best'); }}><Video size={17} /> {tr('Видео', 'Відео')}</button>
-              <button className={mode === 'audio' ? 'selected' : ''} onClick={() => { setMode('audio'); setQuality('mp3'); }}><Music2 size={17} /> {tr('Аудио', 'Аудіо')}</button>
+            <div className="brand__text">
+              <b>{egg === 'ruslan' ? 'КліперКлітор' : egg === 'rusik' ? 'бустер 1 сентября' : 'ClipperClitor'}</b>
+              <small className="brand__tagline">
+                {egg === 'ruslan' ? 'Завантажувач на базі yt-dlp. Слава Україні!' : 'Загрузчик на базе yt-dlp'}
+              </small>
             </div>
-            <div className="sectionhead"><b>{mode === 'video' ? tr('Качество видео', 'Якість відео') : tr('Формат аудио', 'Формат аудіо')}</b></div>
-            <div className="quality">
-              {qOptions.map(([v, t]) => (
-                <button key={v} className={quality === v ? 'chosen' : ''} onClick={() => setQuality(v)}>{t}{quality === v && <Check size={14} />}</button>
-              ))}
-            </div>
+          </div>
 
-            {mode === 'video' && (
-              <>
-                <div className="sectionhead trimhead"><b><Video size={16} /> {tr('Формат видео', 'Формат відео')}</b></div>
-                <div className="formats">
-                  {(['mp4', 'webm'] as const).map((c) => {
-                    const size = fmtEstimate(info?.sizes?.[c]?.[quality]);
-                    return (
-                      <button key={c} className={container === c ? 'chosen' : ''} onClick={() => setContainer(c)}>
-                        {c === 'mp4' ? 'MP4' : 'WebM'}
-                        {size && <small>≈ {size}</small>}
-                        {container === c && <Check size={14} />}
-                      </button>
-                    );
-                  })}
+          <nav className="nav" aria-label={tr('Разделы', 'Розділи')}>
+            <SegmentedControl
+              value={page === 'settings' ? null : page}
+              onChange={handleNavChange}
+              ariaLabel={tr('Разделы', 'Розділи')}
+              options={[
+                {
+                  value: 'download',
+                  label: (
+                    <span className="nav__tab-label">
+                      <DownloadMinimalisticIcon />
+                      <span>{tr('Загрузка', 'Завантаження')}</span>
+                    </span>
+                  ),
+                },
+                {
+                  value: 'queue',
+                  label: (
+                    <span className="nav__tab-label">
+                      <ListCheckIcon />
+                      <span>{tr('Очередь', 'Черга')}</span>
+                      {activeJobsCount > 0 && <span className="nav__badge">{activeJobsCount}</span>}
+                    </span>
+                  ),
+                  ariaLabel:
+                    activeJobsCount > 0
+                      ? `${tr('Очередь', 'Черга')} — ${activeJobsCount} ${tr('активных', 'активних')}`
+                      : undefined,
+                },
+              ]}
+            />
+          </nav>
+
+          <div className="topbar__right">
+            <Tooltip
+              id="components-tooltip"
+              content={
+                <div className="tooltip-content">
+                  <strong>{tr('Системные компоненты', 'Системні компоненти')}</strong>
+                  <span>{componentsLabel}</span>
                 </div>
-              </>
-            )}
-
-            <div className="sectionhead trimhead">
-              <b><Scissors size={16} /> {tr('Обрезка фрагмента', 'Обрізання фрагмента')}</b>
-              <label className="check"><input type="checkbox" checked={trim} onChange={(e) => setTrim(e.target.checked)} /> {tr('Включить', 'Увімкнути')}</label>
-            </div>
-            {trim && (
-              <div className="trim">
-                <div><label className="label">{tr('Начало (ЧЧ:ММ:СС)', 'Початок (ГГ:ХХ:СС)')}</label><input value={start} onChange={(e) => setStart(e.target.value)} placeholder="00:00:00" /></div>
-                <div><label className="label">{tr('Конец (ЧЧ:ММ:СС)', 'Кінець (ГГ:ХХ:СС)')}</label><input value={end} onChange={(e) => setEnd(e.target.value)} placeholder={duration} /></div>
-                <label className="check exact"><input type="checkbox" checked={exact} onChange={(e) => setExact(e.target.checked)} /> {tr('Точная обрезка (медленнее)', 'Точне обрізання (повільніше)')}</label>
-              </div>
-            )}
-
-            <details className="extras">
-              <summary>{tr('Дополнительные параметры', 'Додаткові параметри')} <ChevronDown size={16} /></summary>
-              <div className="extraGrid">
-                {([
-                  ['subs', tr('Субтитры', 'Субтитри')],
-                  ['thumb', tr('Встроить обложку', 'Вбудувати обкладинку')],
-                  ['metadata', tr('Метаданные', 'Метадані')],
-                  ['sponsor', 'SponsorBlock'],
-                  ['playlist', tr('Скачать весь плейлист', 'Завантажити весь плейлист')],
-                ] as const).map(([k, label]) => (
-                  <label className="check" key={k}><input type="checkbox" checked={extras[k]} onChange={(e) => setExtras((o) => ({ ...o, [k]: e.target.checked }))} />{label}</label>
-                ))}
-              </div>
-              {extras.playlist && <small>{tr('Будет скачан весь плейлист из ссылки.', 'Буде завантажено весь плейлист із посилання.')}</small>}
-            </details>
-
-            {error && <div className="error">{localizePhrases(error, ua)}</div>}
-          </main>
-
-          <aside>
-            <section className="panel">
-              <h3>{tr('Сохранение', 'Збереження')}</h3>
-              <label className="label">{tr('Папка загрузки', 'Папка завантаження')}</label>
-              <div className="folderrow">
-                <input value={folder} onChange={(e) => setFolder(e.target.value)} placeholder={tr('Выбери папку…', 'Вибери папку…')} />
-                <button className="soft" onClick={chooseFolder}><Folder size={16} /> {tr('Обзор', 'Огляд')}</button>
-              </div>
-              <div className="hint">{tr('Путь запоминается. Файлы сохраняются локально на компьютере.', 'Шлях запам’ятовується. Файли зберігаються локально на комп’ютері.')}</div>
-              <button className="blue download" onClick={download}><Download size={18} /> {tr('Скачать', 'Завантажити')}</button>
-              <div className="footnote">{tr('yt-dlp и FFmpeg устанавливаются автоматически при первом запуске.', 'yt-dlp і FFmpeg встановлюються автоматично під час першого запуску.')}</div>
-            </section>
-            <section className="panel mini">
-              <h3>{tr('Быстрые пресеты', 'Швидкі пресети')}</h3>
-              <button onClick={() => { setMode('audio'); setQuality('mp3'); }}><AudioLines size={16} /> MP3</button>
-              <button onClick={() => { setMode('video'); setQuality('1080p'); }}><Video size={16} /> {tr('Видео 1080p', 'Відео 1080p')}</button>
-              <button onClick={() => { setMode('video'); setQuality('best'); }}><Gauge size={16} /> {tr('Лучшее качество', 'Найкраща якість')}</button>
-            </section>
-          </aside>
-        </div>
-      )}
-
-      {page === 'queue' && (
-        <section className="panel pagepanel">
-          <div className="paneltitle">
-            <div><h2>{tr('Очередь загрузок', 'Черга завантажень')}</h2><p>{tr('Активные и завершённые задачи.', 'Активні та завершені завдання.')}</p></div>
-            <div className="queueactions">
-              <button className="soft" onClick={() => setPage('download')}>＋ {tr('Новая загрузка', 'Нове завантаження')}</button>
-              <button className="soft danger" onClick={clearQueue}><Trash2 size={14} /> {tr('Очистить', 'Очистити')}</button>
-            </div>
+              }
+            >
+              <span
+                className={`status status-chip status-chip--${chipState}`}
+                tabIndex={0}
+                role="status"
+                aria-live="polite"
+                aria-label={`${tr('Системные компоненты', 'Системні компоненти')}: ${componentsLabel}`}
+              >
+                {chipLoading ? (
+                  <>
+                    <LoaderIcon className="spin status-chip__loader" />
+                    <span className="status-chip__label">{chipLabel}</span>
+                    <ProgressBar
+                      className="progress--mini status-chip__mini"
+                      value={chipBarValue}
+                      label={tr('Прогресс компонентов', 'Прогрес компонентів')}
+                      valueText={chipPercent != null ? `${chipPercent}%` : undefined}
+                    />
+                    {chipPercent != null && <span className="status-chip__percent">{chipPercent}%</span>}
+                  </>
+                ) : toolsError ? (
+                  <>
+                    <DangerCircleIcon />
+                    <span className="status-chip__label">{tr('Компоненты: ошибка', 'Компоненти: помилка')}</span>
+                  </>
+                ) : toolsReady ? (
+                  <span className="status-chip__pair">
+                    <span className="status-chip__item">
+                      yt-dlp <CheckCircleIcon />
+                    </span>
+                    <span className="status-chip__sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="status-chip__item">
+                      FFmpeg <CheckCircleIcon />
+                    </span>
+                  </span>
+                ) : (
+                  <span className="status-chip__label">{localizePhrases(tools, ua)}</span>
+                )}
+              </span>
+            </Tooltip>
+            <Tooltip
+              id="settings-tooltip"
+              content={page === 'settings' ? tr('Назад', 'Назад') : tr('Настройки', 'Налаштування')}
+            >
+              <IconButton
+                label={tr('Настройки', 'Налаштування')}
+                variant="secondary"
+                className={`topbar__settings${page === 'settings' ? ' is-active' : ''}`}
+                aria-pressed={page === 'settings'}
+                onClick={openSettings}
+              >
+                <SettingsIcon />
+              </IconButton>
+            </Tooltip>
           </div>
-          {jobs.length === 0 ? <div className="empty">{tr('Очередь пока пуста.', 'Черга поки порожня.')}</div> : jobs.map((j) => (
-            <div className="job" key={j.id}>
-              <div className="jobtop">
-                <div><b>{j.name}</b><small>{j.url}</small></div>
-                <div className="jobactions">
-                  <span>{jobStatusLabel(j.status)}</span>
-                  {j.status === 'downloading' && <button className="soft danger" onClick={() => cancel(j.id)}><X size={14} /> {tr('Отменить', 'Скасувати')}</button>}
-                </div>
-              </div>
-              <div className="console">{j.logs.slice(-5).join('\n') || tr('Ожидание вывода yt-dlp…', 'Очікування виводу yt-dlp…')}</div>
-            </div>
-          ))}
-        </section>
-      )}
+        </header>
 
-      {page === 'settings' && (
-        <section className="panel pagepanel">
-          <div className="paneltitle">
-            <div><h2>{tr('Настройки', 'Налаштування')}</h2><p>{tr('Обновления, системные компоненты и параметры приложения.', 'Оновлення, системні компоненти та параметри застосунку.')}</p></div>
-            <button className="soft" onClick={() => setPage('download')}>← {tr('Назад', 'Назад')}</button>
-          </div>
+        {page === 'download' && (
+          <DownloadPage
+            tr={tr}
+            ua={ua}
+            url={url}
+            urlError={urlError}
+            urlInputRef={urlInputRef}
+            onUrlChange={handleUrlChange}
+            onUrlKeyDown={handleUrlKeyDown}
+            onPaste={pasteFromClipboard}
+            autoAnalyze={autoAnalyze}
+            analysisState={analysisState}
+            info={info}
+            analysisError={analysisError}
+            onAnalyze={manualAnalyze}
+            mode={mode}
+            onModeChange={handleModeChange}
+            quality={quality}
+            onQualityChange={setQuality}
+            container={container}
+            onContainerChange={setContainer}
+            clipOn={clipOn}
+            onClipToggle={handleClipToggle}
+            clipAvailable={clipAvailable}
+            clipMax={clipMax}
+            clipStart={clipStart}
+            clipEnd={clipEnd}
+            onSliderChange={handleSliderChange}
+            startInput={startInput}
+            endInput={endInput}
+            onStartInput={handleStartInput}
+            onEndInput={handleEndInput}
+            onStartBlur={handleStartBlur}
+            onEndBlur={handleEndBlur}
+            clipError={clipError}
+            clipStartInvalid={clipStartInvalid}
+            clipEndInvalid={clipEndInvalid}
+            clipLength={clipLength}
+            exact={exact}
+            onExactChange={setExact}
+            extras={extras}
+            onExtraChange={(key, value) => setExtras((old) => ({ ...old, [key]: value }))}
+            extrasOpen={extrasOpen}
+            onExtrasToggle={() => setExtrasOpen((openState) => !openState)}
+            extrasToggleRef={extrasToggleRef}
+            folder={folder}
+            folderMissing={folderMissing}
+            onChooseFolder={chooseFolder}
+            blockReason={blockReason}
+            canDownload={canDownload}
+            ctaMeta={ctaMeta}
+            submitting={startingDownload}
+            submitError={submitError}
+            onDownload={download}
+          />
+        )}
 
-          <div className="setting">
-            <div>
-              <b>{tr('Обновления ClipperClitor', 'Оновлення КліперКлітор')}</b>
-              <small>{tr('Текущая версия', 'Поточна версія')}: {appVersion || '…'}</small>
-              {updateStatus && <small>{localizePhrases(updateStatus, ua)}</small>}
-            </div>
-            <button className="soft" onClick={() => checkUpdates()} disabled={updateChecking || updateInstalling}>
-              {updateChecking ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />} {tr('Проверить обновления', 'Перевірити оновлення')}
-            </button>
-          </div>
+        {page === 'queue' && (
+          <QueuePage
+            tr={tr}
+            ua={ua}
+            jobs={jobs}
+            actionError={queueActionError}
+            onCancel={cancelJob}
+            onRetry={retryJob}
+            onOpenFolder={openJobFolder}
+            onOpenFile={openJobFile}
+            onToggleLogs={toggleJobLogs}
+            onNewDownload={goToNewDownload}
+            onClear={handleClearClick}
+          />
+        )}
 
-          {updateInfo && (
-            <div className="updatebox">
-              <div>
-                <b>{tr('Доступна версия', 'Доступна версія')} {updateInfo.version}</b>
-                {updateInfo.date && <small> · {new Date(updateInfo.date).toLocaleDateString(ua ? 'uk-UA' : 'ru-RU')}</small>}
-              </div>
-              {updateInfo.body && <p>{updateInfo.body}</p>}
-              {updateProgress && <div className="progress"><i style={{ width: `${updatePercent}%` }} /></div>}
-              {updateProgress && updateProgress.total > 0 && (
-                <small>{tr('Скачано', 'Завантажено')} {Math.round(updateProgress.downloaded / 1048576)} МБ {tr('из', 'із')} {Math.round(updateProgress.total / 1048576)} МБ ({updatePercent}%)</small>
-              )}
-              <button className="blue" onClick={installUpdate} disabled={updateInstalling}>
-                {updateInstalling ? <LoaderCircle className="spin" size={16} /> : <Download size={16} />} {tr('Скачать и установить', 'Завантажити та встановити')}
-              </button>
-            </div>
-          )}
+        {page === 'settings' && (
+          <SettingsPage
+            tr={tr}
+            ua={ua}
+            appVersion={appVersion}
+            pendingUpdateAvailable={Boolean(pendingUpdate)}
+            updateInfo={updateInfo}
+            updateStatus={updateStatus}
+            updateChecking={updateChecking}
+            updateInstalling={updateInstalling}
+            updateProgress={updateProgress}
+            onCheckUpdates={() => void checkUpdates(false)}
+            onInstallUpdate={() => void installUpdate()}
+            ytVersion={ytVersion}
+            ffVersion={ffVersion}
+            ytStatus={ytStatus}
+            ffStatus={ffStatus}
+            updatingYt={updatingYt}
+            updatingFf={updatingFf}
+            toolsText={localizePhrases(tools, ua)}
+            componentProgress={componentProgress}
+            onUpdateYtdlp={() => void updateYtdlp()}
+            onUpdateFfmpeg={() => void updateFfmpeg()}
+            onRecheckComponents={recheckComponents}
+            autoAnalyze={autoAnalyze}
+            onAutoAnalyzeChange={setAutoAnalyze}
+            openFolderAfter={openFolderAfter}
+            onOpenFolderAfterChange={setOpenFolderAfter}
+            onBack={() => setPage(lastMainRef.current)}
+          />
+        )}
 
-          <div className="setting">
-            <div>
-              <b>yt-dlp</b>
-              <small>{tr('Версия', 'Версія')}: {ytVersion || '…'}</small>
-              {ytStatus && <small>{localizePhrases(ytStatus, ua)}</small>}
-            </div>
-            <button className="soft" onClick={updateYtdlp} disabled={updatingYt}>
-              {updatingYt ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />} {tr('Обновить', 'Оновити')}
-            </button>
-          </div>
+        <audio ref={rusikMusicRef} src={rusikMusic} preload="auto" />
+        <audio ref={ukraineMusicRef} src={ukraineMusic} preload="auto" />
+        <footer>
+          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {appVersion || '0.3.0'} ·{' '}
+          {tr('Неофициальный графический интерфейс для yt-dlp', 'Неофіційний графічний інтерфейс для yt-dlp')}
+        </footer>
+      </div>
 
-          <div className="setting">
-            <div>
-              <b>FFmpeg</b>
-              <small>{tr('Версия', 'Версія')}: {ffVersion || '…'}</small>
-              {ffStatus && <small>{localizePhrases(ffStatus, ua)}</small>}
-            </div>
-            <button className="soft" onClick={updateFfmpeg} disabled={updatingFf}>
-              {updatingFf ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />} {tr('Переустановить (~40 МБ)', 'Перевстановити (~40 МБ)')}
-            </button>
-          </div>
-
-          <div className="setting">
-            <div><b>{tr('Системные компоненты', 'Системні компоненти')}</b><small>{localizePhrases(tools, ua)}</small></div>
-            <button className="soft" onClick={() => {
-              setTools('Проверка…');
-              setComponentProgress({});
-              invoke<string>('ensure_tools')
-                .then((msg) => { setTools(msg); setComponentProgress({}); })
-                .catch((e) => { setTools('Ошибка компонентов: ' + e); setComponentProgress({}); });
-            }}>{tr('Проверить / установить', 'Перевірити / встановити')}</button>
-          </div>
-          <p className="disclaimer">{tr('Братик, скачивай все что хочешь короче', 'Братику, завантажуй усе, що хочеш, коротше')}</p>
-        </section>
-      )}
-
-      <audio ref={rusikMusicRef} src={rusikMusic} preload="auto" />
-      <audio ref={ukraineMusicRef} src={ukraineMusic} preload="auto" />
-      <footer>{egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {appVersion || '0.2.13'} · {tr('Неофициальный графический интерфейс для yt-dlp', 'Неофіційний графічний інтерфейс для yt-dlp')}</footer>
-    </div>
+      <ConfirmDialog
+        open={clearConfirmOpen}
+        title={tr('Очистить завершённые?', 'Очистити завершені?')}
+        description={
+          <>
+            {tr(
+              'Активные загрузки продолжат работать — мы уберём только завершённые задачи.',
+              'Активні завантаження продовжать працювати — ми приберемо лише завершені завдання.',
+            )}{' '}
+            {tr('Завершённых задач', 'Завершених завдань')}: {finishedJobsCount}.
+          </>
+        }
+        confirmLabel={tr('Очистить завершённые', 'Очистити завершені')}
+        cancelLabel={tr('Отмена', 'Скасувати')}
+        tone="danger"
+        onConfirm={removeFinishedJobs}
+        onCancel={() => setClearConfirmOpen(false)}
+      />
     </>
   );
 }
 
-createRoot(document.getElementById('root')!).render(<React.StrictMode><App /></React.StrictMode>);
+function toolsCheckingLabel(tools: string, loading: boolean, ua: boolean, tr: (ru: string, uk: string) => string): string {
+  if (!loading) return localizePhrases(tools, ua);
+  if (tools.startsWith('Проверка')) return tr('Проверка…', 'Перевірка…');
+  return localizePhrases(tools, ua);
+}
+
+createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <SolarProvider size={20} strokeWidth={1.5}>
+      <App />
+    </SolarProvider>
+  </React.StrictMode>,
+);

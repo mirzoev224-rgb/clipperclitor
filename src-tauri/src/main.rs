@@ -19,7 +19,7 @@ static TOOLS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct AppState { jobs: Mutex<HashMap<String, Arc<AtomicBool>>>, children: Mutex<HashMap<String, Arc<Mutex<Child>>>> }
-#[derive(Serialize)] struct VideoInfo { title: String, duration: Option<f64>, thumbnail: Option<String>, formats: Vec<FormatInfo>, sizes: HashMap<String, HashMap<String, Option<u64>>> }
+#[derive(Serialize)] struct VideoInfo { title: String, duration: Option<f64>, thumbnail: Option<String>, channel: Option<String>, formats: Vec<FormatInfo>, sizes: HashMap<String, HashMap<String, Option<u64>>>, audio_sizes: HashMap<String, Option<u64>> }
 #[derive(Serialize)] struct FormatInfo { format_id: String, ext: String, height: Option<u32>, resolution: Option<String>, note: Option<String> }
 #[derive(Serialize)] struct ComponentVersions { ytdlp: String, ffmpeg: String }
 
@@ -129,6 +129,25 @@ fn estimate_size(formats: &[serde_json::Value], container: &str, limit: Option<u
     let video_any = best_video_format(formats, cap, |_| true);
     if let Some(size) = combined_size(video_any, audio_any, duration) { return Some(size); }
     best_muxed_format(formats, cap, |_| true).and_then(|m| format_size_bytes(m, duration))
+}
+fn estimate_audio_sizes(formats: &[serde_json::Value], duration: Option<f64>) -> HashMap<String, Option<u64>> {
+    let dur = duration.filter(|d| *d > 0.0);
+    let m4a_stream = best_audio_format(formats, |f| format_ext(f) == "m4a")
+        .or_else(|| best_audio_format(formats, |_| true))
+        .and_then(|f| format_size_bytes(f, duration));
+    // m4a: размер лучшего аудиопотока, иначе оценка AAC V0 ≈ 256 кбит/с
+    let m4a = m4a_stream.or_else(|| dur.map(|d| (d * 256_000.0 / 8.0) as u64));
+    // mp3: --audio-quality 0 (VBR V0, в среднем ≈ 245 кбит/с)
+    let mp3 = dur.map(|d| (d * 245_000.0 / 8.0) as u64);
+    // wav: 16 бит, стерео, 48 кГц = 192 000 байт/с; flac ≈ 60% от wav
+    let wav = dur.map(|d| (d * 192_000.0) as u64);
+    let flac = dur.map(|d| (d * 192_000.0 * 0.6) as u64);
+    let mut out = HashMap::new();
+    out.insert("mp3".to_string(), mp3);
+    out.insert("m4a".to_string(), m4a);
+    out.insert("wav".to_string(), wav);
+    out.insert("flac".to_string(), flac);
+    out
 }
 fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
@@ -658,7 +677,14 @@ async fn get_video_info(app: tauri::AppHandle, url: String) -> Result<VideoInfo,
                 sizes.insert(container.to_string(), qmap);
             }
         }
-        Ok(VideoInfo { title: v.get("title").and_then(|x| x.as_str()).unwrap_or("Без названия").to_string(), duration, thumbnail: v.get("thumbnail").and_then(|x| x.as_str()).map(str::to_string), formats, sizes })
+        let audio_sizes = match v.get("formats").and_then(|x| x.as_array()) {
+            Some(arr) => estimate_audio_sizes(arr, duration),
+            None => estimate_audio_sizes(&[], duration),
+        };
+        let channel = v.get("channel").and_then(|x| x.as_str()).filter(|x| !x.trim().is_empty())
+            .or_else(|| v.get("uploader").and_then(|x| x.as_str()).filter(|x| !x.trim().is_empty()))
+            .or_else(|| v.get("uploader_id").and_then(|x| x.as_str()).filter(|x| !x.trim().is_empty()));
+        Ok(VideoInfo { title: v.get("title").and_then(|x| x.as_str()).unwrap_or("Без названия").to_string(), duration, thumbnail: v.get("thumbnail").and_then(|x| x.as_str()).map(str::to_string), channel: channel.map(str::to_string), formats, sizes, audio_sizes })
     }).await.map_err(|e| e.to_string())?
 }
 #[derive(serde::Deserialize)] struct DownloadOptions { url: String, mode: String, quality: String, container: String, folder: String, start: Option<String>, end: Option<String>, exact: bool, subs: bool, thumb: bool, metadata: bool, sponsor: bool, playlist: bool }
@@ -713,12 +739,55 @@ async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, optio
 }
 #[tauri::command]
 fn cancel_download(state: State<'_, AppState>, id: String) -> Result<(), String> { if let Some(flag)=state.jobs.lock().map_err(|e|e.to_string())?.get(&id) { flag.store(true, Ordering::Relaxed); } Ok(()) }
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() { return Err("Файл или папка не найдены".into()); }
+    let p = PathBuf::from(trimmed);
+    if !p.exists() { return Err("Файл или папка не найдены".into()); }
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe").arg(&p).spawn().map_err(|e| format!("Не удалось открыть: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        Err("Открытие доступно только в Windows".into())
+    }
+}
+#[tauri::command]
+fn reveal_path(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() { return Err("Папка не найдена".into()); }
+    let p = PathBuf::from(trimmed);
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("explorer.exe");
+        if p.is_file() {
+            cmd.raw_arg(format!("/select,\"{}\"", p.display()));
+        } else if p.is_dir() {
+            cmd.arg(&p);
+        } else if let Some(parent) = p.parent().filter(|parent| parent.is_dir()) {
+            cmd.arg(parent);
+        } else {
+            return Err("Папка не найдена".into());
+        }
+        cmd.spawn().map_err(|e| format!("Не удалось открыть: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        Err("Открытие доступно только в Windows".into())
+    }
+}
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![ensure_tools,get_video_info,start_download,cancel_download,get_component_versions,update_ytdlp,update_ffmpeg])
+        .invoke_handler(tauri::generate_handler![ensure_tools,get_video_info,start_download,cancel_download,get_component_versions,update_ytdlp,update_ffmpeg,open_path,reveal_path])
         .run(tauri::generate_context!()).expect("error while running tauri application");
 }
