@@ -39,7 +39,7 @@ import type {
 } from './types';
 import { displayVersion, fmt, fmtEstimate, fmtSize, isValidUrl, parseClock } from './lib/format';
 import { localizePhrases } from './lib/phrases';
-import { emptyProgress, parseOutputLine, parseProgressLine } from './lib/progress';
+import { advanceProgress, buildProgressHint, emptyProgress, parseOutputLine } from './lib/progress';
 import { DownloadPage } from './pages/DownloadPage';
 import { QueuePage } from './pages/QueuePage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -270,13 +270,16 @@ function App() {
 
     listen<Log>('download-output', (event) => {
       const { id, line } = event.payload;
-      const progress = parseProgressLine(line);
       const output = parseOutputLine(line);
       setJobs((old) =>
         old.map((job) => {
           if (job.id !== id) return job;
           const next: Job = { ...job, logs: [...job.logs.slice(-79), line] };
-          if (progress) next.progress = { ...next.progress, ...progress };
+          const nextProgress = advanceProgress(job.progress, line, {
+            hint: job.sizeHint ?? null,
+            mode: job.mode,
+          });
+          if (nextProgress !== job.progress) next.progress = nextProgress;
           if (output) {
             next.filePath = output.path;
             next.filePathFinal = output.final;
@@ -298,6 +301,17 @@ function App() {
                 status,
                 finishedAt: Date.now(),
                 logsOpen: status === 'error' ? true : job.logsOpen,
+                progress:
+                  status === 'done'
+                    ? {
+                        ...job.progress,
+                        percent: 100,
+                        eta: '00:00',
+                        tracker: job.progress.tracker
+                          ? { ...job.progress.tracker, shownPercent: 100, etaSec: 0 }
+                          : job.progress.tracker,
+                      }
+                    : job.progress,
               }
             : job,
         ),
@@ -710,6 +724,9 @@ function App() {
       sponsor: extras.sponsor,
       playlist: extras.playlist,
     };
+    const clipRatio =
+      clipOn && clipLength != null && info?.duration && info.duration > 0 ? clipLength / info.duration : 1;
+    const sizeHint = buildProgressHint(info, request.mode, request.quality, request.container, clipRatio);
     setStartingDownload(true);
     try {
       const id = await invoke<string>('start_download', {
@@ -739,6 +756,7 @@ function App() {
         logs: [],
         logsOpen: false,
         request,
+        sizeHint,
         progress: emptyProgress(),
         filePath: null,
         filePathFinal: false,
@@ -803,6 +821,7 @@ function App() {
         logs: [],
         logsOpen: false,
         request,
+        sizeHint: job.sizeHint ?? null,
         progress: emptyProgress(),
         filePath: null,
         filePathFinal: false,
@@ -1216,7 +1235,7 @@ function App() {
         <audio ref={rusikMusicRef} src={rusikMusic} preload="auto" />
         <audio ref={ukraineMusicRef} src={ukraineMusic} preload="auto" />
         <footer>
-          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {displayVersion(appVersion) || '1.0.1'} ·{' '}
+          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {displayVersion(appVersion) || '1.0.2'} ·{' '}
           {tr('Неофициальный графический интерфейс для yt-dlp', 'Неофіційний графічний інтерфейс для yt-dlp')}
         </footer>
       </div>
