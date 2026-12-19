@@ -37,7 +37,7 @@ import type {
   UpdateInfo,
   VideoContainer,
 } from './types';
-import { fmt, fmtEstimate, fmtSize, isValidUrl, parseClock } from './lib/format';
+import { displayVersion, fmt, fmtEstimate, fmtSize, isValidUrl, parseClock } from './lib/format';
 import { localizePhrases } from './lib/phrases';
 import { emptyProgress, parseOutputLine, parseProgressLine } from './lib/progress';
 import { DownloadPage } from './pages/DownloadPage';
@@ -455,12 +455,13 @@ function App() {
   let blockReason = '';
   if (!url.trim()) blockReason = tr('Сначала вставь ссылку', 'Спочатку встав посилання');
   else if (!validUrl) blockReason = tr('Это не похоже на ссылку. Проверь адрес.', 'Це не схоже на посилання. Перевір адресу.');
-  else if (analyzing) blockReason = tr('Анализируем ссылку…', 'Аналізуємо посилання…');
   else if (clipOn && !clipValid) blockReason = tr('Проверь начало и конец фрагмента', 'Перевір початок і кінець фрагмента');
   else if (startingDownload) blockReason = tr('Запускаем загрузку…', 'Запускаємо завантаження…');
   else if (folderMissing) blockReason = tr('Выбери папку сохранения', 'Вибери папку збереження');
 
-  const canDownload = blockReason === '' && validUrl && !folderMissing && !analyzing && !startingDownload && clipValid;
+  // Analysis is optional: never block download while the preview is still loading.
+  // This restores the 0.2.x behaviour for throttled/blocked YouTube metadata.
+  const canDownload = blockReason === '' && validUrl && !folderMissing && !startingDownload && clipValid;
 
   const ctaMeta = useMemo(() => {
     if (!info || analysisState !== 'success' || !validUrl) return '';
@@ -553,6 +554,15 @@ function App() {
     setInfo(null);
     setClipOn(false);
     setSubmitError('');
+    // Don't let a slow/blocked YouTube metadata request hang the preview forever:
+    // after the timeout the preview fails, but downloading stays available.
+    const timeoutId = window.setTimeout(() => {
+      if (runId !== analyzeRunRef.current) return;
+      analyzeRunRef.current += 1;
+      analyzedUrlRef.current = '';
+      setAnalysisError('Анализ занял слишком много времени. Можно скачать сразу — кнопка «Скачать» работает и без анализа.');
+      setAnalysisState('error');
+    }, 25000);
     try {
       const data = await invoke<Info>('get_video_info', { url: trimmed });
       if (runId !== analyzeRunRef.current) return;
@@ -569,6 +579,8 @@ function App() {
       analyzedUrlRef.current = '';
       setAnalysisError(String(error));
       setAnalysisState('error');
+    } finally {
+      window.clearTimeout(timeoutId);
     }
   }
 
@@ -673,6 +685,15 @@ function App() {
       return;
     }
     if (!canDownload) return;
+    // Starting a download no longer waits for the preview. Stop the pending
+    // analysis so its late result can't overwrite the queue state.
+    if (analysisState === 'pending' || analysisState === 'loading') {
+      window.clearTimeout(analyzeTimerRef.current);
+      analyzeTimerRef.current = undefined;
+      analyzeRunRef.current += 1;
+      setAnalysisError('');
+      setAnalysisState(info ? 'success' : 'idle');
+    }
     const folderValue = folder.trim();
     const request: DownloadRequest = {
       url: url.trim(),
@@ -834,7 +855,7 @@ function App() {
       if (found) {
         setPendingUpdate(found);
         setUpdateInfo({ version: found.version, body: found.body, date: found.date });
-        setUpdateStatus(`Доступна новая версия ${found.version}.`);
+        setUpdateStatus(`Доступна новая версия ${displayVersion(found.version)}.`);
       } else {
         setPendingUpdate(null);
         setUpdateInfo(null);
@@ -1195,7 +1216,7 @@ function App() {
         <audio ref={rusikMusicRef} src={rusikMusic} preload="auto" />
         <audio ref={ukraineMusicRef} src={ukraineMusic} preload="auto" />
         <footer>
-          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {appVersion || '1.0.0'} ·{' '}
+          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {displayVersion(appVersion) || '1.0.1'} ·{' '}
           {tr('Неофициальный графический интерфейс для yt-dlp', 'Неофіційний графічний інтерфейс для yt-dlp')}
         </footer>
       </div>

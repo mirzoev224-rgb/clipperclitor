@@ -33,6 +33,14 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Resolve display version
+        id: display_version
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $display = if ($version -match '^(\d+\.\d+)\.0$') { $Matches[1] } else { $version }
+          "display=$display" >> $env:GITHUB_OUTPUT
+
       - name: Build and publish release
         uses: tauri-apps/tauri-action@v1
         env:
@@ -41,8 +49,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
-          releaseName: 'ClipperClitor v__VERSION__'
-          releaseBody: 'Автоматическая сборка ClipperClitor v__VERSION__.'
+          releaseName: 'ClipperClitor v${{ steps.display_version.outputs.display }}'
+          releaseBody: 'Автоматическая сборка ClipperClitor v${{ steps.display_version.outputs.display }}.'
           releaseDraft: false
           prerelease: false
           updaterJsonPreferNsis: true

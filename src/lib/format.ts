@@ -71,3 +71,13 @@ export const hostnameFromUrl = (value: string): string => {
     return '';
   }
 };
+
+/**
+ * User-facing version label: 1.0.0 -> 1.0, 1.1.0 -> 1.1, 1.0.1 -> 1.0.1.
+ * Internal semver (updater, npm, Cargo) always keeps all three parts.
+ */
+export const displayVersion = (version: string | null | undefined): string => {
+  const value = (version ?? '').trim().replace(/^v/i, '');
+  const round = /^(\d+\.\d+)\.0$/.exec(value);
+  return round ? round[1] : value;
+};

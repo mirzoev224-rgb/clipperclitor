@@ -38,6 +38,21 @@ fn hidden_command(program: &Path) -> Command {
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
+fn is_youtube_url(url: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    u.contains("youtube.com") || u.contains("youtu.be") || u.contains("youtube-nocookie.com")
+}
+/// Network hardening for throttled/blocked regions: prefer IPv4 (YouTube treats IPv6 harshly),
+/// avoid premature socket timeouts, keep retrying and split downloads into chunks.
+fn add_network_args(cmd: &mut Command, url: &str, downloading: bool) {
+    cmd.args(["--socket-timeout", "30", "--retries", "20", "--fragment-retries", "20"]);
+    if is_youtube_url(url) {
+        cmd.arg("--force-ipv4");
+        if downloading {
+            cmd.args(["--concurrent-fragments", "4", "--http-chunk-size", "1M"]);
+        }
+    }
+}
 fn video_format(quality: &str, container: &str) -> String {
     let limit = match quality {
         "2160p" => "[height<=2160]",
@@ -656,7 +671,10 @@ async fn get_video_info(app: tauri::AppHandle, url: String) -> Result<VideoInfo,
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (exe, _) = ensure_tools_inner(&handle, &dir)?;
-        let out = hidden_command(&exe).args(["--dump-single-json", "--no-warnings", "--no-playlist", &url]).output().map_err(|e| e.to_string())?;
+        let mut cmd = hidden_command(&exe);
+        cmd.args(["--dump-single-json", "--no-warnings", "--no-playlist"]);
+        add_network_args(&mut cmd, &url, false);
+        let out = cmd.arg(&url).output().map_err(|e| e.to_string())?;
         if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).to_string()); }
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("Не удалось разобрать ответ yt-dlp: {e}"))?;
         let mut formats = Vec::new();
@@ -697,6 +715,7 @@ async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, optio
     let out_dir = PathBuf::from(&options.folder); fs::create_dir_all(&out_dir).map_err(|e| format!("Не удалось создать папку: {e}"))?;
     let id = format!("job-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
     let mut cmd = hidden_command(&exe); cmd.arg("--newline").arg("--no-warnings").arg("--ffmpeg-location").arg(ffmpeg).arg("-o").arg(out_dir.join("%(title)s.%(ext)s"));
+    add_network_args(&mut cmd, &options.url, true);
     if options.playlist { cmd.arg("--yes-playlist"); } else { cmd.arg("--no-playlist"); }
     if options.mode == "audio" { cmd.args(["-x", "--audio-format", &options.quality, "--audio-quality", "0"]); }
     else {

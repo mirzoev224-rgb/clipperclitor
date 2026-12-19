@@ -6,7 +6,7 @@ import {
 } from '@solar-icons/react/linear';
 import smileImage from '../assets/smile.png';
 import type { ComponentProgress, UpdateInfo } from '../types';
-import { fmtSize } from '../lib/format';
+import { displayVersion, fmtSize } from '../lib/format';
 import { localizePhrases } from '../lib/phrases';
 import { Button } from '../ui/Button';
 import { ProgressBar } from '../ui/ProgressBar';
@@ -101,7 +101,7 @@ export function SettingsPage(props: SettingsPageProps) {
                     {tr('Обновления ClipperClitor', 'Оновлення КліперКлітор')}
                   </span>
                   <span className="version-pill" title={tr('Текущая версия', 'Поточна версія')}>
-                    {tr('Версия', 'Версія')} {props.appVersion || '…'}
+                    {tr('Версия', 'Версія')} {displayVersion(props.appVersion) || '…'}
                   </span>
                 </div>
                 <div
@@ -135,7 +135,7 @@ export function SettingsPage(props: SettingsPageProps) {
             <div className="update-card" aria-live="polite">
               <div className="update-card__head">
                 <span className="update-card__title">
-                  {tr('Доступна версия', 'Доступна версія')} {props.updateInfo.version}
+                  {tr('Доступна версия', 'Доступна версія')} {displayVersion(props.updateInfo.version)}
                 </span>
                 {props.updateInfo.date && (
                   <span className="update-card__date">
