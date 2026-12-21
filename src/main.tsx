@@ -24,6 +24,7 @@ import './styles/components.css';
 import './styles/pages.css';
 import type {
   AnalysisState,
+  CacheClearResult,
   ComponentProgress,
   ComponentVersions,
   DownloadMode,
@@ -107,6 +108,11 @@ function App() {
   const [ffStatus, setFfStatus] = useState('');
   const [updatingYt, setUpdatingYt] = useState(false);
   const [updatingFf, setUpdatingFf] = useState(false);
+
+  // Cache / temporary files
+  const [cacheBytes, setCacheBytes] = useState<number | null>(null);
+  const [cacheStatus, setCacheStatus] = useState('');
+  const [cacheClearing, setCacheClearing] = useState(false);
 
   // App updates
   const [appVersion, setAppVersion] = useState('');
@@ -354,9 +360,13 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Component versions are loaded when Settings opens
+  // Component versions and cache size are loaded when Settings opens
   useEffect(() => {
-    if (page === 'settings') void loadComponentVersions();
+    if (page === 'settings') {
+      void loadComponentVersions();
+      setCacheStatus('');
+      void loadCacheSize();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page]);
 
@@ -556,6 +566,16 @@ function App() {
 
   const activeJobsCount = jobs.filter(isActiveJob).length;
   const finishedJobsCount = jobs.length - activeJobsCount;
+  const cacheDisabled =
+    cacheClearing ||
+    analysisState === 'pending' ||
+    analysisState === 'loading' ||
+    startingDownload ||
+    activeJobsCount > 0 ||
+    updatingYt ||
+    updatingFf ||
+    updateInstalling ||
+    chipLoading;
 
   // ---------- Actions ----------
   async function runAnalyze(target: string) {
@@ -984,6 +1004,44 @@ function App() {
       });
   }
 
+  async function loadCacheSize() {
+    setCacheBytes(null);
+    try {
+      const bytes = await invoke<number>('get_cache_size');
+      setCacheBytes(bytes);
+    } catch (error) {
+      console.error('Ошибка подсчёта кэша:', error);
+      setCacheStatus('Не удалось посчитать кэш: ' + String(error));
+    }
+  }
+
+  async function clearCache() {
+    if (cacheClearing) return;
+    setCacheClearing(true);
+    setCacheStatus('Очистка кэша…');
+    try {
+      const result = await invoke<CacheClearResult>('clear_cache');
+      setCacheBytes(result.remaining);
+      // Avoid showing "0,0 МБ" for tiny leftovers that WebView recreates right away.
+      if (result.freed >= 50 * 1024) {
+        setCacheStatus(
+          result.remaining >= 1024 * 1024
+            ? `Очищено: ${fmtSize(result.freed)} · осталось ${fmtSize(result.remaining)}`
+            : `Очищено: ${fmtSize(result.freed)}`,
+        );
+      } else if (result.remaining >= 1024 * 1024) {
+        setCacheStatus('Не удалось очистить: файлы используются');
+      } else {
+        setCacheStatus('Кэш уже пуст');
+      }
+    } catch (error) {
+      console.error('Ошибка очистки кэша:', error);
+      setCacheStatus('Не удалось очистить кэш: ' + String(error));
+    } finally {
+      setCacheClearing(false);
+    }
+  }
+
   function handleNavChange(next: 'download' | 'queue') {
     lastMainRef.current = next;
     setPage(next);
@@ -1228,6 +1286,11 @@ function App() {
             onAutoAnalyzeChange={setAutoAnalyze}
             openFolderAfter={openFolderAfter}
             onOpenFolderAfterChange={setOpenFolderAfter}
+            cacheBytes={cacheBytes}
+            cacheStatus={cacheStatus}
+            cacheClearing={cacheClearing}
+            cacheDisabled={cacheDisabled}
+            onClearCache={() => void clearCache()}
             onBack={() => setPage(lastMainRef.current)}
           />
         )}
@@ -1235,7 +1298,7 @@ function App() {
         <audio ref={rusikMusicRef} src={rusikMusic} preload="auto" />
         <audio ref={ukraineMusicRef} src={ukraineMusic} preload="auto" />
         <footer>
-          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {displayVersion(appVersion) || '1.0.3'} ·{' '}
+          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {displayVersion(appVersion) || '1.0.4'} ·{' '}
           {tr('Неофициальный графический интерфейс для yt-dlp', 'Неофіційний графічний інтерфейс для yt-dlp')}
         </footer>
       </div>

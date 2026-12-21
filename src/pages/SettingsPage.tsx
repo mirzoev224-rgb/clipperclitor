@@ -3,6 +3,7 @@ import {
   DownloadIcon,
   LoaderIcon,
   RefreshIcon,
+  TrashBinMinimalisticIcon,
 } from '@solar-icons/react/linear';
 import smileImage from '../assets/smile.png';
 import type { ComponentProgress, UpdateInfo } from '../types';
@@ -42,6 +43,11 @@ type SettingsPageProps = {
   onAutoAnalyzeChange: (checked: boolean) => void;
   openFolderAfter: boolean;
   onOpenFolderAfterChange: (checked: boolean) => void;
+  cacheBytes: number | null;
+  cacheStatus: string;
+  cacheClearing: boolean;
+  cacheDisabled: boolean;
+  onClearCache: () => void;
   onBack: () => void;
 };
 
@@ -69,6 +75,12 @@ export function SettingsPage(props: SettingsPageProps) {
 
   const hasUpdateProgress = props.updateInstalling || props.updateProgress !== null;
   const updateBarValue = updatePercent != null ? updatePercent : props.updateInstalling ? null : 0;
+  const cacheStatusText = props.cacheStatus ? localizePhrases(props.cacheStatus, ua) : '';
+  const cacheStatusTone = /^(Ошибка|Помилка|Не удалось|Не вдалося)/.test(cacheStatusText)
+    ? 'error'
+    : /^(Очищено|Кэш уже пуст|Кеш уже порожній)/.test(cacheStatusText)
+      ? 'success'
+      : 'muted';
 
   return (
     <main className="page page--settings" aria-label={tr('Настройки', 'Налаштування')}>
@@ -299,6 +311,58 @@ export function SettingsPage(props: SettingsPageProps) {
               'Провідник відкриється, коли файл буде готовий.',
             )}
           />
+        </div>
+      </section>
+
+      <section className="settings-group" aria-labelledby="group-storage">
+        <h2 className="group-title" id="group-storage">
+          {tr('Хранилище', 'Сховище')}
+        </h2>
+        <div className="group-card">
+          <div className="setting-row">
+            <div className="setting-row__main">
+              <div className="setting-row__text">
+                <span className="setting-row__title">
+                  {tr('Кэш и временные файлы', 'Кеш і тимчасові файли')}
+                </span>
+                <span className="setting-row__desc">
+                  {tr(
+                    'Кэш WebView, временные файлы yt-dlp и установщика обновлений. Настройки и скачанные видео не затрагиваются.',
+                    'Кеш WebView, тимчасові файли yt-dlp і інсталятора оновлень. Налаштування й завантажені відео не зачіпаються.',
+                  )}
+                </span>
+                <span
+                  className={cx(
+                    'setting-row__status',
+                    props.cacheStatus
+                      ? `setting-row__status--${cacheStatusTone}`
+                      : 'setting-row__status--muted',
+                  )}
+                  role="status"
+                  aria-live="polite"
+                >
+                  {props.cacheStatus
+                    ? cacheStatusText
+                    : props.cacheBytes != null
+                      ? props.cacheBytes >= 50 * 1024
+                        ? `${tr('Занято', 'Зайнято')}: ${fmtSize(props.cacheBytes)}`
+                        : tr('Кэш пуст', 'Кеш порожній')
+                      : tr('Подсчёт…', 'Підрахунок…')}
+                </span>
+              </div>
+            </div>
+            <div className="setting-row__action">
+              <Button
+                variant="secondary"
+                size="md"
+                onClick={props.onClearCache}
+                disabled={props.cacheClearing || props.cacheDisabled}
+              >
+                {props.cacheClearing ? <LoaderIcon className="spin" /> : <TrashBinMinimalisticIcon />}
+                <span>{tr('Очистить кэш', 'Очистити кеш')}</span>
+              </Button>
+            </div>
+          </div>
         </div>
       </section>
 

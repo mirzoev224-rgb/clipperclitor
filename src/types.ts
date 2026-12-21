@@ -107,6 +107,7 @@ export type Job = {
 export type Egg = 'none' | 'rusik' | 'ruslan';
 
 export type ComponentVersions = { ytdlp: string; ffmpeg: string };
+export type CacheClearResult = { freed: number; remaining: number };
 export type ComponentProgress = { component: string; stage: string; downloaded: number; total: number };
 export type UpdateInfo = { version: string; body?: string | null; date?: string | null };
 export type Page = 'download' | 'queue' | 'settings';

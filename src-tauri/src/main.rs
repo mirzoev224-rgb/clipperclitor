@@ -808,12 +808,120 @@ fn reveal_path(path: String) -> Result<(), String> {
         Err("Открытие доступно только в Windows".into())
     }
 }
+const WEBVIEW_CACHE_DIRS: &[&str] = &[
+    "Default/Cache",
+    "Default/Code Cache",
+    "Default/GPUCache",
+    "Default/DawnWebGPUCache",
+    "Default/DawnGraphiteCache",
+    "Default/Media Cache",
+    "GPUPersistentCache",
+    "ShaderCache",
+    "GrShaderCache",
+];
+fn path_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if meta.is_file() { return meta.len(); }
+    if !meta.is_dir() { return 0; }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() { total = total.saturating_add(path_size(&entry.path())); }
+    }
+    total
+}
+fn remove_tree_contents(path: &Path) {
+    let Ok(entries) = fs::read_dir(path) else { return };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else { continue };
+        let child = entry.path();
+        if file_type.is_dir() {
+            remove_tree_contents(&child);
+            let _ = fs::remove_dir(&child);
+        } else {
+            let _ = fs::remove_file(&child);
+        }
+    }
+}
+fn is_tools_temp(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.starts_with("tmp") && lower.ends_with(".tmp"))
+        || lower.ends_with(".part")
+        || lower == "ffmpeg-temp"
+        || lower == "ffmpeg-full.zip"
+        || lower == "ffmpeg.zip"
+        || lower == "ffmpeg.new.exe"
+        || lower == "ffmpeg.exe.old"
+}
+fn is_updater_temp(name: &str) -> bool {
+    (name.starts_with("ClipperClitor-") || name.starts_with("Clipper-")) && name.contains("-updater-")
+}
+/// Returns cache/temp paths to clean, with a flag telling whether to remove a directory itself
+/// (WebView cache roots are kept so the running WebView can keep using them).
+fn cache_targets(app: &tauri::AppHandle) -> Vec<(PathBuf, bool)> {
+    let mut targets = Vec::new();
+    if let Ok(local) = app.path().app_local_data_dir() {
+        let webview = local.join("EBWebView");
+        for rel in WEBVIEW_CACHE_DIRS {
+            let mut path = webview.clone();
+            for part in rel.split('/') { path.push(part); }
+            if path.exists() { targets.push((path, false)); }
+        }
+    }
+    if let Ok(tools) = tools_dir(app) {
+        if let Ok(entries) = fs::read_dir(&tools) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if is_tools_temp(&name) { targets.push((entry.path(), true)); }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_updater_temp(&name) { targets.push((entry.path(), true)); }
+        }
+    }
+    targets
+}
+fn cache_bytes(app: &tauri::AppHandle) -> u64 {
+    cache_targets(app).iter().map(|(path, _)| path_size(path)).sum()
+}
+#[derive(Serialize)]
+struct CacheClearResult {
+    freed: u64,
+    remaining: u64,
+}
+fn clear_cache_targets(app: &tauri::AppHandle) -> CacheClearResult {
+    let targets = cache_targets(app);
+    let before: u64 = targets.iter().map(|(path, _)| path_size(path)).sum();
+    for (path, remove_dir_itself) in &targets {
+        let Ok(meta) = fs::symlink_metadata(path) else { continue };
+        if meta.is_dir() {
+            remove_tree_contents(path);
+            if *remove_dir_itself { let _ = fs::remove_dir(path); }
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let after: u64 = targets.iter().map(|(path, _)| path_size(path)).sum();
+    CacheClearResult { freed: before.saturating_sub(after), remaining: after }
+}
+#[tauri::command]
+async fn get_cache_size(app: tauri::AppHandle) -> Result<u64, String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || cache_bytes(&handle)).await.map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn clear_cache(app: tauri::AppHandle) -> Result<CacheClearResult, String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || clear_cache_targets(&handle)).await.map_err(|e| e.to_string())
+}
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![ensure_tools,get_video_info,start_download,cancel_download,get_component_versions,update_ytdlp,update_ffmpeg,open_path,reveal_path])
+        .invoke_handler(tauri::generate_handler![ensure_tools,get_video_info,start_download,cancel_download,get_component_versions,update_ytdlp,update_ffmpeg,open_path,reveal_path,get_cache_size,clear_cache])
         .run(tauri::generate_context!()).expect("error while running tauri application");
 }
