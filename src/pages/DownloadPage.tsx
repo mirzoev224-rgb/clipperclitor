@@ -4,6 +4,7 @@ import {
   CheckCircleIcon,
   ClipboardPasteIcon,
   ClockCircleIcon,
+  CloseIcon,
   DangerCircleIcon,
   DangerTriangleIcon,
   DownloadIcon,
@@ -30,7 +31,7 @@ import type {
 import { fmt, fmtEstimate, middleTruncate } from '../lib/format';
 import { localizePhrases } from '../lib/phrases';
 import { Badge } from '../ui/Badge';
-import { Button } from '../ui/Button';
+import { Button, IconButton } from '../ui/Button';
 import { Checkbox } from '../ui/Checkbox';
 import { Chip } from '../ui/Chip';
 import { FieldError, InlineError } from '../ui/InlineError';
@@ -51,6 +52,7 @@ type DownloadPageProps = {
   onUrlChange: (value: string) => void;
   onUrlKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
   onPaste: () => void;
+  onClear: () => void;
   autoAnalyze: boolean;
   analysisState: AnalysisState;
   info: Info | null;
@@ -210,6 +212,18 @@ export function DownloadPage(props: DownloadPageProps) {
               <span className="url-input__spinner" role="status" aria-label={tr('Анализ ссылки', 'Аналіз посилання')}>
                 <LoaderIcon className="spin" />
               </span>
+            )}
+            {props.url.length > 0 && (
+              <IconButton
+                label={tr('Очистить ссылку', 'Очистити посилання')}
+                title={tr('Очистить ссылку', 'Очистити посилання')}
+                variant="ghost"
+                size="md"
+                className="url-input__clear"
+                onClick={props.onClear}
+              >
+                <CloseIcon />
+              </IconButton>
             )}
             <Button
               variant="secondary"

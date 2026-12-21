@@ -640,6 +640,21 @@ function App() {
     setSubmitError('');
   }
 
+  function clearUrl() {
+    window.clearTimeout(analyzeTimerRef.current);
+    analyzeTimerRef.current = undefined;
+    analyzeRunRef.current += 1;
+    analyzedUrlRef.current = '';
+    setUrl('');
+    setUrlError('');
+    setSubmitError('');
+    setInfo(null);
+    setAnalysisError('');
+    setAnalysisState('idle');
+    setClipOn(false);
+    urlInputRef.current?.focus();
+  }
+
   function handleUrlKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
     if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
@@ -1195,6 +1210,7 @@ function App() {
             onUrlChange={handleUrlChange}
             onUrlKeyDown={handleUrlKeyDown}
             onPaste={pasteFromClipboard}
+            onClear={clearUrl}
             autoAnalyze={autoAnalyze}
             analysisState={analysisState}
             info={info}
@@ -1298,7 +1314,7 @@ function App() {
         <audio ref={rusikMusicRef} src={rusikMusic} preload="auto" />
         <audio ref={ukraineMusicRef} src={ukraineMusic} preload="auto" />
         <footer>
-          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {displayVersion(appVersion) || '1.0.4'} ·{' '}
+          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {displayVersion(appVersion) || '1.0.5'} ·{' '}
           {tr('Неофициальный графический интерфейс для yt-dlp', 'Неофіційний графічний інтерфейс для yt-dlp')}
         </footer>
       </div>

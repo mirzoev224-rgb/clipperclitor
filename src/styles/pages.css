@@ -311,6 +311,15 @@
   color: var(--accent);
 }
 
+.url-input__clear {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.url-input__clear:hover:not(:disabled) {
+  color: var(--text);
+}
+
 .url-input__paste {
   flex-shrink: 0;
 }
