@@ -1235,7 +1235,7 @@ function App() {
         <audio ref={rusikMusicRef} src={rusikMusic} preload="auto" />
         <audio ref={ukraineMusicRef} src={ukraineMusic} preload="auto" />
         <footer>
-          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {displayVersion(appVersion) || '1.0.2'} ·{' '}
+          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {displayVersion(appVersion) || '1.0.3'} ·{' '}
           {tr('Неофициальный графический интерфейс для yt-dlp', 'Неофіційний графічний інтерфейс для yt-dlp')}
         </footer>
       </div>

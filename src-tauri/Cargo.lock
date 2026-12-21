@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "clipper"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "flate2",
  "fs2",

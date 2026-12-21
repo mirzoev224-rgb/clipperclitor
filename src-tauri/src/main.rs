@@ -34,6 +34,13 @@ const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/downlo
 
 fn hidden_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
+    // yt-dlp creates temporary files in the current directory while probing formats.
+    // Launching the app from a shortcut/Win+R can leave cwd as C:\Windows\System32,
+    // which is not writable for a regular user (Permission denied -> analysis fails).
+    // Always run bundled tools from their own writable directory.
+    if let Some(dir) = program.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cmd.current_dir(dir);
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
