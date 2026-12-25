@@ -13,7 +13,11 @@ use std::{
 use fs2::FileExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use tauri::{Emitter, Manager, State};
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter, Manager, State,
+};
 
 static TOOLS_LOCK: Mutex<()> = Mutex::new(());
 
@@ -916,12 +920,62 @@ async fn clear_cache(app: tauri::AppHandle) -> Result<CacheClearResult, String> 
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || clear_cache_targets(&handle)).await.map_err(|e| e.to_string())
 }
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+fn stop_active_jobs(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if let Ok(jobs) = state.jobs.lock() {
+        for flag in jobs.values() { flag.store(true, Ordering::Relaxed); }
+    }
+    let pids: Vec<u32> = match state.children.lock() {
+        Ok(children) => children.values().filter_map(|child| child.lock().ok().map(|c| c.id())).collect(),
+        Err(_) => Vec::new(),
+    };
+    for pid in pids {
+        kill_process_tree(pid);
+    }
+}
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open_item = MenuItem::with_id(app, "tray-open", "Открыть ClipperClitor", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray-quit", "Выход", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&open_item, &separator, &quit_item])?;
+    TrayIconBuilder::with_id("clipper-tray")
+        .icon(tauri::include_image!("icons/32x32.png"))
+        .tooltip("ClipperClitor — загрузчик видео")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray-open" => show_main_window(app),
+            "tray-quit" => {
+                stop_active_jobs(app);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
+        .setup(|app| {
+            setup_tray(app)?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![ensure_tools,get_video_info,start_download,cancel_download,get_component_versions,update_ytdlp,update_ffmpeg,open_path,reveal_path,get_cache_size,clear_cache])
         .run(tauri::generate_context!()).expect("error while running tauri application");
 }

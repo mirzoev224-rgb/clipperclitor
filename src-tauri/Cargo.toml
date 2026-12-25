@@ -1,6 +1,6 @@
 [package]
 name = "clipper"
-version = "1.0.5"
+version = "1.0.6"
 description = "ClipperClitor — a friendly desktop interface for yt-dlp"
 authors = ["ClipperClitor"]
 edition = "2021"
@@ -9,7 +9,7 @@ edition = "2021"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
