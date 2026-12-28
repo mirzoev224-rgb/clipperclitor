@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod net_proxy;
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -58,6 +59,12 @@ fn is_youtube_url(url: &str) -> bool {
 fn add_network_args(cmd: &mut Command, url: &str, downloading: bool) {
     cmd.args(["--socket-timeout", "30", "--retries", "20", "--fragment-retries", "20"]);
     if is_youtube_url(url) {
+        // Route YouTube through the built-in local proxy, which resolves hostnames over
+        // DNS-over-HTTPS (with a Quad9 DNS fallback). This keeps YouTube working when
+        // ISP/national DNS drops its domains; other sites keep using system DNS as before.
+        if let Some(proxy) = net_proxy::proxy_url_for_ytdlp() {
+            cmd.arg("--proxy").arg(proxy);
+        }
         cmd.arg("--force-ipv4");
         if downloading {
             cmd.args(["--concurrent-fragments", "4", "--http-chunk-size", "1M"]);
