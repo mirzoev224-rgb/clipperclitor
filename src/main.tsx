@@ -286,7 +286,7 @@ function App() {
             mode: job.mode,
           });
           if (nextProgress !== job.progress) next.progress = nextProgress;
-          if (output) {
+          if (output && job.status === 'downloading') {
             next.filePath = output.path;
             next.filePathFinal = output.final;
           }
@@ -297,8 +297,9 @@ function App() {
       unlistenOutput = fn;
     });
 
-    listen<{ id: string; success: boolean; cancelled?: boolean }>('download-finished', (event) => {
+    listen<{ id: string; success: boolean; cancelled?: boolean; filePath?: string | null }>('download-finished', (event) => {
       const status: JobStatus = event.payload.cancelled ? 'cancelled' : event.payload.success ? 'done' : 'error';
+      const finalPath = event.payload.filePath ?? null;
       setJobs((old) =>
         old.map((job) =>
           job.id === event.payload.id
@@ -307,6 +308,8 @@ function App() {
                 status,
                 finishedAt: Date.now(),
                 logsOpen: status === 'error' ? true : job.logsOpen,
+                filePath: status === 'done' ? finalPath : job.filePath,
+                filePathFinal: status === 'done' ? Boolean(finalPath) : job.filePathFinal,
                 progress:
                   status === 'done'
                     ? {
@@ -1314,7 +1317,7 @@ function App() {
         <audio ref={rusikMusicRef} src={rusikMusic} preload="auto" />
         <audio ref={ukraineMusicRef} src={ukraineMusic} preload="auto" />
         <footer>
-          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {displayVersion(appVersion) || '1.0.7'} ·{' '}
+          {egg === 'ruslan' ? 'КліперКлітор' : 'ClipperClitor'} {displayVersion(appVersion) || '1.0.8'} ·{' '}
           {tr('Неофициальный графический интерфейс для yt-dlp', 'Неофіційний графічний інтерфейс для yt-dlp')}
         </footer>
       </div>

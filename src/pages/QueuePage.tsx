@@ -260,7 +260,7 @@ function JobCard({
                 </span>
               </>
             )}
-            {!active && job.status === 'error' && percent == null && (
+            {!active && job.status === 'error' && (
               <span className="metric metric--waiting">
                 <StopCircleIcon />
                 <span>{tr('Загрузка прервалась', 'Завантаження перервалося')}</span>

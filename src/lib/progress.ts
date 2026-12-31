@@ -408,15 +408,15 @@ export const advanceProgress = (
   if (existingMatch) {
     const t = makeTracker();
     const path = existingMatch[1].trim();
-    const last = t.streams[t.streams.length - 1];
-    if (last && !last.finished) {
-      last.dest = last.dest ?? path;
-      last.finished = true;
-      last.fraction = 1;
-      last.sawProgress = true;
-    } else {
-      addStream(t, path, true);
+    // The whole item is already on disk: mark every stream of it as finished so the
+    // weighted progress does not stop at the video share (e.g. 96.7%).
+    for (const stream of t.streams) {
+      stream.dest = stream.dest ?? path;
+      stream.finished = true;
+      stream.fraction = 1;
+      stream.sawProgress = true;
     }
+    while (t.streams.length < Math.max(1, t.weights.length)) addStream(t, path, true);
     return finishProgress(prev, t, null, null);
   }
 

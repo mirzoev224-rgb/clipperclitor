@@ -23,7 +23,7 @@ use tauri::{
 static TOOLS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
-struct AppState { jobs: Mutex<HashMap<String, Arc<AtomicBool>>>, children: Mutex<HashMap<String, Arc<Mutex<Child>>>> }
+struct AppState { jobs: Mutex<HashMap<String, Arc<AtomicBool>>>, children: Mutex<HashMap<String, Arc<Mutex<Child>>>>, staging: Mutex<HashMap<String, PathBuf>> }
 #[derive(Serialize)] struct VideoInfo { title: String, duration: Option<f64>, thumbnail: Option<String>, channel: Option<String>, formats: Vec<FormatInfo>, sizes: HashMap<String, HashMap<String, Option<u64>>>, audio_sizes: HashMap<String, Option<u64>> }
 #[derive(Serialize)] struct FormatInfo { format_id: String, ext: String, height: Option<u32>, resolution: Option<String>, note: Option<String> }
 #[derive(Serialize)] struct ComponentVersions { ytdlp: String, ffmpeg: String }
@@ -723,6 +723,120 @@ async fn get_video_info(app: tauri::AppHandle, url: String) -> Result<VideoInfo,
         Ok(VideoInfo { title: v.get("title").and_then(|x| x.as_str()).unwrap_or("Без названия").to_string(), duration, thumbnail: v.get("thumbnail").and_then(|x| x.as_str()).map(str::to_string), channel: channel.map(str::to_string), formats, sizes, audio_sizes })
     }).await.map_err(|e| e.to_string())?
 }
+static OUTPUT_MOVE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Makes a safe, human-readable suffix for a fragment download from its HH:MM:SS bounds.
+fn clip_range_label(start: &str, end: &str) -> Option<String> {
+    let clean = |value: &str| -> String {
+        value.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '.' }).collect()
+    };
+    let start = clean(start);
+    let end = clean(end);
+    if start.is_empty() || end.is_empty() { None } else { Some(format!("[{start}-{end}]")) }
+}
+
+fn unique_destination(dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+    let first = dir.join(file_name);
+    if fs::symlink_metadata(&first).is_err() { return first; }
+    let name = file_name.to_string_lossy();
+    let path = Path::new(name.as_ref());
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+    let ext = path.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    for n in 2..=9999u32 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if fs::symlink_metadata(&candidate).is_err() { return candidate; }
+    }
+    dir.join(format!("{stem} ({}){ext}", std::process::id()))
+}
+
+/// Moves finished files out of the per-job staging folder. Existing files in the destination
+/// folder are never overwritten: a ` (2)`, ` (3)`, ... suffix is chosen instead. This also works
+/// when the existing file is locked by another program (yt-dlp would fail renaming over it).
+fn move_work_files(work_dir: &Path, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let _guard = OUTPUT_MOVE_LOCK.lock().map_err(|e| e.to_string())?;
+    let mut files: Vec<PathBuf> = fs::read_dir(work_dir)
+        .map_err(|e| format!("Не удалось прочитать временную папку: {e}"))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    files.sort();
+    let mut moved = Vec::new();
+    for src in files {
+        let Some(name) = src.file_name() else { continue };
+        let mut dst = unique_destination(out_dir, name);
+        let mut last_error = None;
+        for attempt in 0..5 {
+            match fs::rename(&src, &dst) {
+                Ok(()) => { last_error = None; moved.push(dst); break; }
+                Err(error) => {
+                    last_error = Some(error);
+                    thread::sleep(Duration::from_millis(80 * (attempt + 1)));
+                    dst = unique_destination(out_dir, name);
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            return Err(format!("Не удалось сохранить файл «{}»: {error}", name.to_string_lossy()));
+        }
+    }
+    Ok(moved)
+}
+
+fn is_media_file(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi" | "ts" | "mp3" | "m4a" | "opus" | "ogg" | "oga" | "wav" | "flac" | "aac")
+}
+
+/// Picks the main downloaded file (video/audio) among the files moved out of staging,
+/// so "Открыть файл" opens the media rather than a subtitle or thumbnail.
+fn primary_output(moved: &[PathBuf]) -> Option<PathBuf> {
+    let mut media: Vec<&PathBuf> = moved.iter().filter(|path| is_media_file(path)).collect();
+    if media.is_empty() { return moved.last().cloned(); }
+    media.sort_by_key(|path| (fs::metadata(path).map(|m| m.len()).unwrap_or(0), path.file_name().map(|n| n.to_os_string())));
+    media.pop().cloned()
+}
+
+/// Removes staging folders left behind by an earlier crashed or killed run. Folders touched
+/// during the last six hours are kept, so a download running in another app instance is safe.
+fn cleanup_stale_staging(out_dir: &Path, active: &[PathBuf]) {
+    const MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
+    let Ok(entries) = fs::read_dir(out_dir) else { return; };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".clipper-tmp-job-") { continue; }
+        let path = entry.path();
+        if active.iter().any(|p| p == &path) { continue; }
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) { continue; }
+        let mut newest = entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+        if let Ok(children) = fs::read_dir(&path) {
+            for child in children.flatten() {
+                if let Ok(modified) = child.metadata().and_then(|m| m.modified()) {
+                    if modified > newest { newest = modified; }
+                }
+            }
+        }
+        if now.duration_since(newest).map(|age| age >= MAX_AGE).unwrap_or(false) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn emit_pipe<R: Read + Send + 'static>(pipe: R, app: tauri::AppHandle, job: String, work_prefix: String, out_prefix: String) {
+    thread::spawn(move || {
+        for line in BufReader::new(pipe).lines().flatten() {
+            let line = if work_prefix.is_empty() { line } else {
+                // Replace the staging folder with the real destination folder; handle the
+                // separator explicitly so a drive root (e.g. `D:\`) does not lose its slash.
+                let with_sep = line.replace(&format!("{work_prefix}\\"), &format!("{out_prefix}\\"));
+                with_sep.replace(&format!("{work_prefix}/"), &format!("{out_prefix}/")).replace(&work_prefix, &out_prefix)
+            };
+            let _ = app.emit("download-output", serde_json::json!({"id": job, "line": line}));
+        }
+    });
+}
+
 #[derive(serde::Deserialize)] struct DownloadOptions { url: String, mode: String, quality: String, container: String, folder: String, start: Option<String>, end: Option<String>, exact: bool, subs: bool, thumb: bool, metadata: bool, sponsor: bool, playlist: bool }
 #[tauri::command]
 async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, options: DownloadOptions) -> Result<String, String> {
@@ -732,7 +846,23 @@ async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, optio
     let (exe, ffmpeg) = tauri::async_runtime::spawn_blocking(move || ensure_tools_inner(&handle, &dir)).await.map_err(|e| e.to_string())??;
     let out_dir = PathBuf::from(&options.folder); fs::create_dir_all(&out_dir).map_err(|e| format!("Не удалось создать папку: {e}"))?;
     let id = format!("job-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
-    let mut cmd = hidden_command(&exe); cmd.arg("--newline").arg("--no-warnings").arg("--ffmpeg-location").arg(ffmpeg).arg("-o").arg(out_dir.join("%(title)s.%(ext)s"));
+    // Download into a per-job staging folder so yt-dlp never sees an existing output file:
+    // otherwise it skips the download ("has already been downloaded") and its metadata
+    // postprocessor can fail with WinError 5 while renaming over a file locked by another app.
+    let work_dir = out_dir.join(format!(".clipper-tmp-{}", id));
+    if fs::symlink_metadata(&work_dir).is_ok() { let _ = fs::remove_dir_all(&work_dir); }
+    let active_staging: Vec<PathBuf> = state.staging.lock().map(|map| map.values().cloned().collect()).unwrap_or_default();
+    cleanup_stale_staging(&out_dir, &active_staging);
+    fs::create_dir_all(&work_dir).map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
+    state.staging.lock().map_err(|e| e.to_string())?.insert(id.clone(), work_dir.clone());
+    let range_label = options.start.as_deref().zip(options.end.as_deref()).and_then(|(s, e)| clip_range_label(s, e));
+    let template_name = match &range_label {
+        Some(label) => format!("%(title)s {label}.%(ext)s"),
+        None => "%(title)s.%(ext)s".to_string(),
+    };
+    let work_prefix = work_dir.to_string_lossy().to_string();
+    let out_prefix = out_dir.to_string_lossy().trim_end_matches(|c| c == '\\' || c == '/').to_string();
+    let mut cmd = hidden_command(&exe); cmd.arg("--newline").arg("--no-warnings").arg("--ffmpeg-location").arg(ffmpeg).arg("-o").arg(work_dir.join(template_name));
     add_network_args(&mut cmd, &options.url, true);
     if options.playlist { cmd.arg("--yes-playlist"); } else { cmd.arg("--no-playlist"); }
     if options.mode == "audio" { cmd.args(["-x", "--audio-format", &options.quality, "--audio-quality", "0"]); }
@@ -747,15 +877,21 @@ async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, optio
     if options.sponsor { cmd.args(["--sponsorblock-remove", "all"]); }
     if let (Some(s), Some(e)) = (&options.start, &options.end) { if !s.is_empty() && !e.is_empty() { cmd.arg("--download-sections").arg(format!("*{}-{}", s, e)); if options.exact { cmd.arg("--force-keyframes-at-cuts"); } } }
     cmd.arg(&options.url).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("Не удалось запустить yt-dlp: {e}"))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if let Ok(mut map) = state.staging.lock() { map.remove(&id); }
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(format!("Не удалось запустить yt-dlp: {e}"));
+        }
+    };
     let stdout = child.stdout.take(); let stderr = child.stderr.take();
     let child_arc = Arc::new(Mutex::new(child)); let cancel = Arc::new(AtomicBool::new(false));
     state.jobs.lock().map_err(|e| e.to_string())?.insert(id.clone(), cancel.clone()); state.children.lock().map_err(|e| e.to_string())?.insert(id.clone(), child_arc.clone());
     let app_handle = app.clone(); let job_id = id.clone(); let child_for_wait = child_arc.clone();
     thread::spawn(move || {
-        let read_pipe = |pipe: Option<std::process::ChildStdout>, event: &'static str, app: tauri::AppHandle, job: String| { if let Some(pipe)=pipe { thread::spawn(move || { for line in BufReader::new(pipe).lines().flatten() { let _=app.emit(event, serde_json::json!({"id":job,"line":line})); } }); } };
-        read_pipe(stdout, "download-output", app_handle.clone(), job_id.clone());
-        if let Some(pipe)=stderr { let a=app_handle.clone(); let j=job_id.clone(); thread::spawn(move || { for line in BufReader::new(pipe).lines().flatten() { let _=a.emit("download-output", serde_json::json!({"id":j,"line":line})); } }); }
+        if let Some(pipe) = stdout { emit_pipe(pipe, app_handle.clone(), job_id.clone(), work_prefix.clone(), out_prefix.clone()); }
+        if let Some(pipe) = stderr { emit_pipe(pipe, app_handle.clone(), job_id.clone(), work_prefix, out_prefix); }
         let mut cancel_sent = false;
         let status = loop {
             if cancel.load(Ordering::Relaxed) && !cancel_sent {
@@ -769,8 +905,27 @@ async fn start_download(app: tauri::AppHandle, state: State<'_, AppState>, optio
             thread::sleep(Duration::from_millis(250));
         };
         let cancelled = cancel.load(Ordering::Relaxed);
-        let success = !cancelled && status.map(|s| s.success()).unwrap_or(false);
-        let _=app_handle.emit("download-finished",serde_json::json!({"id":job_id,"success":success,"cancelled":cancelled}));
+        let mut success = !cancelled && status.map(|s| s.success()).unwrap_or(false);
+        let mut final_path: Option<String> = None;
+        if success {
+            match move_work_files(&work_dir, &out_dir) {
+                Ok(moved) => {
+                    final_path = primary_output(&moved).map(|p| p.to_string_lossy().to_string());
+                    let _ = fs::remove_dir_all(&work_dir);
+                }
+                Err(error) => {
+                    success = false;
+                    let _ = app_handle.emit("download-output", serde_json::json!({"id": job_id, "line": format!("ERROR: {error}. Файл остался во временной папке: {}", work_dir.to_string_lossy())}));
+                }
+            }
+        } else {
+            let _ = fs::remove_dir_all(&work_dir);
+        }
+        if let Ok(mut staging) = app_handle.state::<AppState>().staging.lock() { staging.remove(&job_id); }
+        if let Some(path) = &final_path {
+            let _ = app_handle.emit("download-output", serde_json::json!({"id": job_id, "line": format!("[clipper] Файл сохранён: {path}")}));
+        }
+        let _=app_handle.emit("download-finished",serde_json::json!({"id":job_id,"success":success,"cancelled":cancelled,"filePath":final_path}));
     });
     Ok(id)
 }
@@ -939,12 +1094,31 @@ fn stop_active_jobs(app: &tauri::AppHandle) {
     if let Ok(jobs) = state.jobs.lock() {
         for flag in jobs.values() { flag.store(true, Ordering::Relaxed); }
     }
-    let pids: Vec<u32> = match state.children.lock() {
-        Ok(children) => children.values().filter_map(|child| child.lock().ok().map(|c| c.id())).collect(),
+    let children: Vec<Arc<Mutex<Child>>> = match state.children.lock() {
+        Ok(children) => children.values().cloned().collect(),
         Err(_) => Vec::new(),
     };
-    for pid in pids {
-        kill_process_tree(pid);
+    let pids: Vec<u32> = children.iter().filter_map(|child| child.lock().ok().map(|c| c.id())).collect();
+    for pid in &pids {
+        kill_process_tree(*pid);
+    }
+    // Quitting from the tray exits the process before the waiter threads can clean up, so remove
+    // the per-job staging folders here once the killed yt-dlp processes release their handles.
+    let staging: Vec<PathBuf> = match state.staging.lock() {
+        Ok(map) => map.values().cloned().collect(),
+        Err(_) => Vec::new(),
+    };
+    if staging.is_empty() { return; }
+    for _ in 0..20 {
+        let any_running = children.iter().any(|child| child.lock().ok().and_then(|mut c| c.try_wait().ok().flatten()).is_none());
+        if !any_running { break; }
+        thread::sleep(Duration::from_millis(100));
+    }
+    for dir in staging {
+        for _ in 0..10 {
+            if fs::remove_dir_all(&dir).is_ok() || !dir.exists() { break; }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -985,4 +1159,93 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![ensure_tools,get_video_info,start_download,cancel_download,get_component_versions,update_ytdlp,update_ffmpeg,open_path,reveal_path,get_cache_size,clear_cache])
         .run(tauri::generate_context!()).expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "clipper-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fragment_range_label_is_filename_safe() {
+        assert_eq!(clip_range_label("00:55:43", "00:55:55").as_deref(), Some("[00.55.43-00.55.55]"));
+        assert_eq!(clip_range_label("", "00:00:10"), None);
+        assert_eq!(clip_range_label("00:00:01", "00:00:02"), Some("[00.00.01-00.00.02]".into()));
+    }
+
+    #[test]
+    fn unique_destination_never_overwrites_existing_files() {
+        let dir = temp_dir("unique");
+        fs::write(dir.join("Video.mp4"), b"old").unwrap();
+        assert_eq!(unique_destination(&dir, std::ffi::OsStr::new("Video.mp4")), dir.join("Video (2).mp4"));
+        fs::write(dir.join("Video (2).mp4"), b"old2").unwrap();
+        assert_eq!(unique_destination(&dir, std::ffi::OsStr::new("Video.mp4")), dir.join("Video (3).mp4"));
+        assert_eq!(unique_destination(&dir, std::ffi::OsStr::new("Other.mp4")), dir.join("Other.mp4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_work_files_keeps_existing_file_and_moves_new_one() {
+        let dir = temp_dir("move");
+        let out = dir.join("out");
+        let work = dir.join("work");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(out.join("Clip.mp4"), b"existing").unwrap();
+        fs::write(work.join("Clip.mp4"), b"new").unwrap();
+        fs::write(work.join("Clip.en.vtt"), b"subs").unwrap();
+        let moved = move_work_files(&work, &out).unwrap();
+        assert_eq!(moved.len(), 2);
+        assert!(moved.contains(&out.join("Clip (2).mp4")));
+        assert!(moved.contains(&out.join("Clip.en.vtt")));
+        assert_eq!(fs::read(out.join("Clip.mp4")).unwrap(), b"existing");
+        assert_eq!(fs::read(out.join("Clip (2).mp4")).unwrap(), b"new");
+        assert_eq!(fs::read(out.join("Clip.en.vtt")).unwrap(), b"subs");
+        assert!(fs::read_dir(&work).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn primary_output_prefers_media_over_subtitles_and_thumbnails() {
+        let moved = vec![
+            PathBuf::from("C:/out/Clip (2).mp4"),
+            PathBuf::from("C:/out/Clip.en.vtt"),
+            PathBuf::from("C:/out/Clip.ru.vtt"),
+            PathBuf::from("C:/out/Clip.jpg"),
+        ];
+        assert_eq!(primary_output(&moved), Some(PathBuf::from("C:/out/Clip (2).mp4")));
+        let audio_only = vec![PathBuf::from("C:/out/Song.opus"), PathBuf::from("C:/out/Song.en.srt")];
+        assert_eq!(primary_output(&audio_only), Some(PathBuf::from("C:/out/Song.opus")));
+        assert_eq!(primary_output(&[]), None);
+    }
+
+    #[test]
+    fn cleanup_stale_staging_keeps_fresh_and_active_folders() {
+        let dir = temp_dir("stale");
+        let fresh = dir.join(".clipper-tmp-job-1");
+        let unrelated = dir.join("normal-folder");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::write(fresh.join("Video.mp4.part"), b"partial").unwrap();
+        cleanup_stale_staging(&dir, &[]);
+        assert!(fresh.exists(), "fresh staging folder must survive cleanup");
+        cleanup_stale_staging(&dir, &[fresh.clone()]);
+        assert!(fresh.exists());
+        assert!(unrelated.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
